@@ -41,6 +41,7 @@ def run_secret_scan(
     scan_git_history: Optional[bool] = None,
     max_commits: Optional[int] = None,
     entropy_threshold: Optional[float] = None,
+    use_ignores: Optional[bool] = None,
 ) -> dict[str, Any]:
     """
     Run secret scan as async task.
@@ -50,6 +51,7 @@ def run_secret_scan(
         scan_git_history: Whether to scan git history
         max_commits: Maximum commits to scan
         entropy_threshold: Entropy threshold for detection
+        use_ignores: Honour ignore files and comments of the target
 
     Returns:
         Scan results dictionary
@@ -62,6 +64,7 @@ def run_secret_scan(
         scan_git_history=scan_git_history,
         max_commits=max_commits,
         entropy_threshold=entropy_threshold,
+        use_ignores=use_ignores,
         show_progress=False,
     )
 

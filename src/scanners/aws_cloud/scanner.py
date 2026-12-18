@@ -9,7 +9,7 @@ example because a permission is missing, is recorded as an error. The result is 
 import asyncio
 import ipaddress
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -20,8 +20,10 @@ from src.core.exceptions import CloudScanError, ConfigurationError, FuFuFaFaErro
 from src.core.logger import ScanLogger
 from src.scanners.aws_cloud.knowledge import RULES
 from src.scanners.base import BaseScanner, Finding, Severity
+from src.scanners.iam_analyzer.conditions import as_list
+from src.scanners.iam_analyzer.public import function_access, is_public_principal
 from src.scanners.secrets.detector import SecretDetector
-from src.utils.aws_boto_helper import AWSClient
+from src.utils.aws_boto_helper import AWSClient, error_code, error_kind, partition_of
 from src.utils.progress import ScanProgress
 
 Check = Callable[[str], None]
@@ -91,48 +93,6 @@ PUBLIC_GROUPS = (
 )
 
 
-def error_code(error: Exception) -> str:
-    """Short reason for an AWS error, without resource names."""
-    if isinstance(error, ClientError):
-        return str(error.response.get("Error", {}).get("Code", "ClientError"))
-    return type(error).__name__
-
-
-_DENIED = ("AccessDenied", "UnauthorizedOperation", "Forbidden", "AuthorizationError", "NotAuth")
-_THROTTLED = ("Throttl", "TooManyRequests", "RequestLimitExceeded", "SlowDown")
-_UNAVAILABLE = (
-    "OptInRequired",
-    "SubscriptionRequired",
-    "EndpointConnection",
-    "InvalidClientTokenId",
-)
-
-
-def error_kind(error: Exception) -> str:
-    """Tell a missing permission from throttling and from a region that is not available."""
-    code = error_code(error)
-    for kind, parts in (
-        ("access_denied", _DENIED),
-        ("throttled", _THROTTLED),
-        ("unavailable", _UNAVAILABLE),
-    ):
-        if any(part in code for part in parts):
-            return kind
-    return "error"
-
-
-def as_list(value: Any) -> list[Any]:
-    """Policy fields hold one value or a list."""
-    return value if isinstance(value, list) else [] if value is None else [value]
-
-
-def is_public_principal(principal: Any) -> bool:
-    """True for Principal "*" in any of its spellings."""
-    return principal == "*" or (
-        isinstance(principal, dict) and "*" in as_list(principal.get("AWS"))
-    )
-
-
 def is_internet(network: str) -> bool:
     """
     True for the whole internet and for large parts of it, such as 0.0.0.0/1.
@@ -144,6 +104,74 @@ def is_internet(network: str) -> bool:
     except ValueError:
         return False
     return parsed.prefixlen < (8 if parsed.version == 4 else 7)
+
+
+def active_blocks(*settings: Optional[dict[str, bool]]) -> dict[str, bool]:
+    """Public access block flags in force. The stricter of account and bucket applies."""
+    flags = ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")
+    return {f: any((s or {}).get(f) for s in settings) for f in flags}
+
+
+def public_access_block(client: Any, **target: str) -> dict[str, bool]:
+    """Settings of a bucket (s3) or of the account (s3control). Empty when there are none."""
+    try:
+        return dict(client.get_public_access_block(**target)["PublicAccessBlockConfiguration"])
+    except ClientError as e:
+        if error_code(e) != "NoSuchPublicAccessBlockConfiguration":
+            raise
+        return {}
+
+
+def public_grants(s3: Any, name: str) -> list[str]:
+    """Permissions that the ACL of a bucket gives to everyone."""
+    grants = s3.get_bucket_acl(Bucket=name).get("Grants", [])
+    return sorted(
+        {g["Permission"] for g in grants if g.get("Grantee", {}).get("URI") in PUBLIC_GROUPS}
+    )
+
+
+def resolve_prefix_lists(
+    aws: AWSClient,
+    ec2: Any,
+    groups: Iterable[dict[str, Any]],
+    failed: Callable[[Exception], None],
+) -> Iterator[dict[str, Any]]:
+    """
+    Add the networks of prefix lists to the rules that use them.
+
+    Yields one group at a time, so that the groups before a failed page are not lost.
+    ``failed`` is called for a list that cannot be read. Its rule stays as it is.
+    """
+    known: dict[str, list[str]] = {}
+
+    def networks(key: str) -> list[str]:
+        if key not in known:
+            known[key] = []
+            try:
+                entries = aws.paginate(
+                    ec2, "get_managed_prefix_list_entries", "Entries", PrefixListId=key
+                )
+                known[key].extend(e["Cidr"] for e in entries)
+            except (ClientError, BotoCoreError) as e:
+                failed(e)
+        return known[key]
+
+    for group in groups:
+        rules = []
+        for rule in group.get("IpPermissions", []):
+            added = [
+                n for item in rule.get("PrefixListIds", []) for n in networks(item["PrefixListId"])
+            ]
+            v4 = [{"CidrIp": n} for n in added if ":" not in n]
+            v6 = [{"CidrIpv6": n} for n in added if ":" in n]
+            rules.append(
+                {
+                    **rule,
+                    "IpRanges": [*rule.get("IpRanges", []), *v4],
+                    "Ipv6Ranges": [*rule.get("Ipv6Ranges", []), *v6],
+                }
+            )
+        yield {**group, "IpPermissions": rules}
 
 
 def _denies_http(statement: dict[str, Any], bucket_arn: str) -> bool:
@@ -227,6 +255,7 @@ class AWSCloudScanner(BaseScanner):
         self.show_progress = show_progress
         self._aws = aws
         self._account_id = ""
+        self._partition = "aws"
         self._resources: dict[str, int] = {}
         self._log = ScanLogger("cloud", "")
 
@@ -250,6 +279,7 @@ class AWSCloudScanner(BaseScanner):
             regions = self.regions or (
                 await asyncio.to_thread(self.aws.get_enabled_regions) if regional else []
             )
+            self._partition = partition_of((regions or [self.aws.region])[0])
             await self._run_all(regions)
         except FuFuFaFaError:
             raise
@@ -375,13 +405,12 @@ class AWSCloudScanner(BaseScanner):
         s3 = self.aws.get_client("s3")
         account: Optional[dict[str, bool]] = {}
         try:
-            account = self.aws.get_client("s3control").get_public_access_block(
-                AccountId=self._account_id
-            )["PublicAccessBlockConfiguration"]
+            account = public_access_block(
+                self.aws.get_client("s3control"), AccountId=self._account_id
+            )
         except ClientError as e:
-            if error_code(e) != "NoSuchPublicAccessBlockConfiguration":
-                self.add_error("s3", f"account public access block: {error_code(e)}", error_kind(e))
-                account = None
+            self.add_error("s3", f"account public access block: {error_code(e)}", error_kind(e))
+            account = None
         for bucket in self._buckets(s3):
             self._count("s3:bucket")
             name = bucket["Name"]
@@ -395,23 +424,11 @@ class AWSCloudScanner(BaseScanner):
 
     def _check_bucket_access(self, s3: Any, name: str, account: Optional[dict[str, bool]]) -> None:
         """``account`` holds the settings of the account, or None if they are unknown."""
-        arn = f"arn:aws:s3:::{name}"
+        arn = f"arn:{self._partition}:s3:::{name}"
         kind = "AWS::S3::Bucket"
-        try:
-            own = s3.get_public_access_block(Bucket=name)["PublicAccessBlockConfiguration"]
-        except ClientError as e:
-            if error_code(e) != "NoSuchPublicAccessBlockConfiguration":
-                raise
-            own = None
-        flags = (
-            "BlockPublicAcls",
-            "IgnorePublicAcls",
-            "BlockPublicPolicy",
-            "RestrictPublicBuckets",
-        )
-        # The stricter of the account and the bucket setting applies.
-        active = {f: bool((account or {}).get(f) or (own or {}).get(f)) for f in flags}
-        missing = [f for f in flags if not active[f]]
+        own = public_access_block(s3, Bucket=name)
+        active = active_blocks(account, own)
+        missing = [f for f, on in active.items() if not on]
         if missing:
             self._report(
                 "S3-PUBLIC-ACCESS-BLOCK" if own else "S3-NO-PUBLIC-ACCESS-BLOCK",
@@ -424,7 +441,7 @@ class AWSCloudScanner(BaseScanner):
                 "Enable all four public access block settings on the bucket or the account",
                 arn,
                 confidence=1.0 if account is not None else 0.5,
-                observed={"bucket": own, "account": account},
+                observed={"bucket": own or None, "account": account},
             )
 
         statements = self._bucket_policy(s3, name)
@@ -441,14 +458,7 @@ class AWSCloudScanner(BaseScanner):
                     arn,
                 )
         if not active["IgnorePublicAcls"]:
-            grants = s3.get_bucket_acl(Bucket=name).get("Grants", [])
-            public = sorted(
-                {
-                    g["Permission"]
-                    for g in grants
-                    if g.get("Grantee", {}).get("URI") in PUBLIC_GROUPS
-                }
-            )
+            public = public_grants(s3, name)
             if public:
                 self._report(
                     "S3-PUBLIC-ACL",
@@ -483,7 +493,7 @@ class AWSCloudScanner(BaseScanner):
         return as_list(policy.get("Statement"))
 
     def _check_bucket_settings(self, s3: Any, name: str) -> None:
-        arn = f"arn:aws:s3:::{name}"
+        arn = f"arn:{self._partition}:s3:::{name}"
         kind = "AWS::S3::Bucket"
         try:
             s3.get_bucket_encryption(Bucket=name)
@@ -527,7 +537,12 @@ class AWSCloudScanner(BaseScanner):
 
     def _check_security_groups(self, region: str) -> None:
         ec2 = self.aws.get_client("ec2", region)
-        for group in self.aws.paginate(ec2, "describe_security_groups", "SecurityGroups"):
+        groups = self.aws.paginate(ec2, "describe_security_groups", "SecurityGroups")
+
+        def failed(e: Exception) -> None:
+            self.add_error("ec2", f"prefix list: {error_code(e)}", error_kind(e), region)
+
+        for group in resolve_prefix_lists(self.aws, ec2, groups, failed):
             self._count("ec2:security_group")
             group_id, name = group["GroupId"], group.get("GroupName", "")
             if name == "default" and (
@@ -694,7 +709,7 @@ class AWSCloudScanner(BaseScanner):
 
     def _check_account(self, region: str) -> None:
         summary = self.aws.get_client("iam").get_account_summary()["SummaryMap"]
-        root = f"arn:aws:iam::{self._account_id}:root"
+        root = f"arn:{self._partition}:iam::{self._account_id}:root"
         if summary.get("AccountAccessKeysPresent"):
             self._report(
                 "IAM-ROOT-ACCESS-KEY",
@@ -912,6 +927,7 @@ class AWSCloudScanner(BaseScanner):
         detector = SecretDetector(
             get_all_patterns(), load_rules(get_settings().secret_rules_path), None
         )
+        detector.inline_ignores = False  # whoever can set a variable must not hide it
         for function in self.aws.paginate(client, "list_functions", "Functions"):
             self._count("lambda:function")
             self._guard("lambda", region, self._check_function, client, function, region, detector)
@@ -944,8 +960,12 @@ class AWSCloudScanner(BaseScanner):
                 region,
             )
         variables = environment.get("Variables", {})
-        text = "\n".join(f'{k}="{v}"' for k, v in variables.items())
-        for hit in detector.detect(text, "lambda.env"):
+        secrets = [
+            (variable, hit)
+            for variable, value in variables.items()
+            for hit in detector.detect(f'{variable}="{value}"', "lambda.env")
+        ]
+        for variable, hit in secrets:
             self._report(
                 "LAMBDA-ENV-SECRET",
                 hit.severity,
@@ -957,10 +977,10 @@ class AWSCloudScanner(BaseScanner):
                 arn,
                 region=region,
                 matched_value=hit.metadata["matched_value"],
-                variable=hit.metadata["line_content"].split("=", 1)[0],
+                variable=variable,
                 secret_check=hit.metadata["secret_check"],
                 confidence=hit.confidence or 0.5,
-                discriminator=hit.metadata["line_content"],
+                discriminator=hit.metadata["discriminator"],
             )
         try:
             policy = json.loads(client.get_policy(FunctionName=name)["Policy"])
@@ -968,27 +988,21 @@ class AWSCloudScanner(BaseScanner):
             if error_code(e) != "ResourceNotFoundException":
                 raise
             policy = {}
-        for statement in as_list(policy.get("Statement")):
-            if statement.get("Effect") == "Allow" and is_public_principal(
-                statement.get("Principal")
-            ):
-                condition = statement.get("Condition")
-                url = "lambda:FunctionUrlAuthType" in json.dumps(condition or {})
-                if condition and not url:
-                    continue
-                self._report(
-                    "LAMBDA-PUBLIC",
-                    Severity.HIGH,
-                    "Lambda Function Is Public",
-                    f"Anyone can invoke function {name} in {region}"
-                    + (" through its function URL" if url else ""),
-                    name,
-                    kind,
-                    "Restrict the resource policy, or set the function URL to AWS_IAM",
-                    arn,
-                    region=region,
-                    discriminator="url" if url else "policy",
-                )
+        public, url = function_access(as_list(policy.get("Statement")))
+        if public == "yes":
+            self._report(
+                "LAMBDA-PUBLIC",
+                Severity.HIGH,
+                "Lambda Function Is Public",
+                f"Anyone can invoke function {name} in {region}"
+                + (" through its function URL" if url else ""),
+                name,
+                kind,
+                "Restrict the resource policy, or set the function URL to AWS_IAM",
+                arn,
+                region=region,
+                discriminator="url" if url else "policy",
+            )
 
     # -- VPC, CloudTrail, KMS, GuardDuty -----------------------------------------
 

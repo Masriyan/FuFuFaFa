@@ -234,6 +234,11 @@ def _finish(
         console.print(
             f"[success]✅ Baseline with {count} findings: {escape(str(write_baseline))}[/]"
         )
+        if count > len(results["findings"]):
+            console.print(
+                f"[warning]⚠️ {count - len(results['findings'])} of them were kept from before, "
+                "because this scan did not cover everything that the baseline does[/]"
+            )
     if baseline:
         hidden = baselines.apply_baseline(results, baseline)
         console.print(f"[dim]{hidden} finding(s) hidden by the baseline[/]")
@@ -387,6 +392,14 @@ def secret_scan(
         Optional[list[str]],
         typer.Option("--exclude", "-x", help="Glob to skip. Can be given more than once"),
     ] = None,
+    ignores: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--ignores/--no-ignores",
+            help="Honour .fufufafaignore and fufufafa:ignore comments of the target  "
+            "[default: only for local paths]",
+        ),
+    ] = None,
     output: OutputOpt = None,
     as_json: JsonOpt = False,
     report: ReportOpt = None,
@@ -418,6 +431,7 @@ def secret_scan(
         exclude_patterns=exclude,
         use_entropy=not no_entropy,
         show_progress=not as_json,
+        use_ignores=ignores,
     )
     _finish(
         asyncio.run(scanner.scan(target)),

@@ -13,8 +13,9 @@ needs, such as a vulnerability in the service that listens on the port.
 
 import json
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from typing import Any, Optional
 
 INTERNET = "internet"
@@ -68,28 +69,55 @@ class ResourceGraph:
             raise KeyError(f"Unknown node in relation {relation.source} -> {relation.target}")
         self.relations.setdefault(relation.source, []).append(relation)
 
-    def reachable(self, start: str, stop: Iterable[str] = ()) -> dict[str, list[Relation]]:
+    def reachable(self, start: str) -> dict[str, list[Relation]]:
         """
         Best path to every node that can be reached.
 
-        Fewer steps win; among paths of the same length, the one with more confidence.
-        ``stop`` names nodes that are reached but not left again.
+        A path is as sure as its least certain step. The surest path wins, then the
+        shortest. A shortcut that depends on something unknown must not hide a chain
+        that is certain.
         """
-        ends = set(stop)
         best: dict[str, list[Relation]] = {start: []}
-        queue = deque([start])
-        while queue:
-            node = queue.popleft()
-            if node in ends:
-                continue
-            for relation in sorted(
-                self.relations.get(node, []), key=lambda r: (-r.confidence, r.target)
-            ):
-                if relation.target not in best:
-                    best[relation.target] = [*best[node], relation]
-                    queue.append(relation.target)
+        for level in self._levels():
+            paths: dict[str, list[Relation]] = {start: []}
+            queue = deque([start])
+            while queue:
+                node = queue.popleft()
+                for relation in self.relations.get(node, []):
+                    if relation.confidence >= level and relation.target not in paths:
+                        paths[relation.target] = [*paths[node], relation]
+                        queue.append(relation.target)
+            for node, path in paths.items():
+                best.setdefault(node, path)
         del best[start]
         return best
+
+    def paths_to(self, goal: str) -> dict[str, Callable[[], list[Relation]]]:
+        """
+        For every node that can reach the goal, a function that returns its best path.
+
+        Searches backwards from the goal once, instead of forwards from every node.
+        """
+        incoming: dict[str, list[Relation]] = {}
+        for group in self.relations.values():
+            for relation in group:
+                incoming.setdefault(relation.target, []).append(relation)
+        result: dict[str, Callable[[], list[Relation]]] = {}
+        for level in self._levels():
+            following: dict[str, Relation] = {}
+            queue = deque([goal])
+            while queue:
+                for relation in incoming.get(queue.popleft(), []):
+                    source = relation.source
+                    if relation.confidence >= level and source != goal and source not in following:
+                        following[source] = relation
+                        queue.append(source)
+            for node in following:
+                result.setdefault(node, partial(_follow, following, node, goal))
+        return result
+
+    def _levels(self) -> list[float]:
+        return sorted({r.confidence for g in self.relations.values() for r in g}, reverse=True)
 
     def export(self, fmt: str) -> str:
         """Render as json or mmd (Mermaid)."""
@@ -116,3 +144,11 @@ class ResourceGraph:
 
 def _label(text: str) -> str:
     return text.replace('"', "#quot;").replace("\n", " ")
+
+
+def _follow(following: dict[str, Relation], node: str, goal: str) -> list[Relation]:
+    path = []
+    while node != goal:
+        path.append(following[node])
+        node = following[node].target
+    return path

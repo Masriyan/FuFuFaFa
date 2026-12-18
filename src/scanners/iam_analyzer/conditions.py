@@ -122,8 +122,14 @@ def evaluate(condition: Any, context: Context) -> Optional[bool]:
 
 def _evaluate_one(operator: str, key: str, expected: list[Any], context: Context) -> Optional[bool]:
     value = context.get(key.lower())
-    name = operator.lower().removesuffix("ifexists")
-    if value is None or name not in _OPERATORS:
+    # Every key in the context has exactly one value, so the set operators change nothing.
+    name = operator.lower().removeprefix("foranyvalue:").removeprefix("forallvalues:")
+    name = name.removesuffix("ifexists")
+    if value is None:
+        return None
+    if name == "null":  # "true" asks for a request without the key
+        return [str(e).lower() for e in expected] == ["false"]
+    if name not in _OPERATORS:
         return None
     compare, negated = _OPERATORS[name]
     answer = any3([compare(str(e), value, context) for e in expected])

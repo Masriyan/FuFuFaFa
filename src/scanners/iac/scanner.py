@@ -112,6 +112,7 @@ class IaCScanner(BaseScanner):
             started_at=started_at,
             metadata={
                 "frameworks": self.frameworks,
+                "skipped_checks": sorted(self.skip_checks or []),
                 **self._stats,
                 "checkov_version": self._version,
                 "ignored_checkov_config": self._has_config(path),

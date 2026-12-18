@@ -20,6 +20,50 @@ from src.core.logger import get_logger
 logger = get_logger(__name__)
 
 
+def error_code(error: Exception) -> str:
+    """Short reason for an AWS error, without resource names."""
+    if isinstance(error, ClientError):
+        return str(error.response.get("Error", {}).get("Code", "ClientError"))
+    return type(error).__name__
+
+
+_DENIED = ("AccessDenied", "UnauthorizedOperation", "Forbidden", "AuthorizationError", "NotAuth")
+_THROTTLED = ("Throttl", "TooManyRequests", "RequestLimitExceeded", "SlowDown")
+_UNAVAILABLE = (
+    "OptInRequired",
+    "SubscriptionRequired",
+    "EndpointConnection",
+    "InvalidClientTokenId",
+)
+
+
+def error_kind(error: Exception) -> str:
+    """Tell a missing permission from throttling and from a region that is not available."""
+    code = error_code(error)
+    for kind, parts in (
+        ("access_denied", _DENIED),
+        ("throttled", _THROTTLED),
+        ("unavailable", _UNAVAILABLE),
+    ):
+        if any(part in code for part in parts):
+            return kind
+    return "error"
+
+
+def partition_of(region: str) -> str:
+    """The first part of every ARN: aws, or another one for China and the US government."""
+    for prefix, partition in (
+        ("cn-", "aws-cn"),
+        ("us-gov-", "aws-us-gov"),
+        ("us-iso-", "aws-iso"),
+        ("us-isob-", "aws-iso-b"),
+        ("eusc-", "aws-eusc"),
+    ):
+        if region.startswith(prefix):
+            return partition
+    return "aws"
+
+
 class AWSClient:
     """
     AWS client wrapper with session management and utilities.

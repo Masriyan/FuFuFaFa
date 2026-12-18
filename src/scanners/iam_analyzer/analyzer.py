@@ -11,6 +11,7 @@ read-only: steps that it denies are dropped, and the others are marked as confir
 
 import asyncio
 import json
+import urllib.parse
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -28,7 +29,8 @@ from src.scanners.iam_analyzer.graph import (
     Principal,
     action_matches,
 )
-from src.utils.aws_boto_helper import AWSClient
+from src.scanners.iam_analyzer.public import ASSUME_ROLE, OUTSIDER, access, names_everyone
+from src.utils.aws_boto_helper import AWSClient, error_code, error_kind
 
 UNUSED_DAYS = 90
 
@@ -134,6 +136,11 @@ class IAMAnalyzer(BaseScanner):
             metadata={
                 "account_id": account_id,
                 **stats,
+                "checks": [
+                    "policies",
+                    *(["escalation"] if self.check_escalation else []),
+                    *(["unused"] if self.check_unused else []),
+                ],
                 "service_control_policies": scp_status,
                 "limitations": self.limitations,
             },
@@ -180,10 +187,11 @@ class IAMAnalyzer(BaseScanner):
                     return levels, "evaluated"
                 target = client.list_parents(ChildId=target)["Parents"][0]["Id"]
         except (ClientError, BotoCoreError, KeyError, IndexError, ValueError) as e:
-            if isinstance(e, ClientError) and (
-                e.response.get("Error", {}).get("Code") == "AWSOrganizationsNotInUseException"
-            ):
+            if error_code(e) == "AWSOrganizationsNotInUseException":
                 return [], "not_in_an_organization"
+            # Most accounts are not allowed to read them. Anything else may work next time.
+            if error_kind(e) != "access_denied":
+                self.add_error("iam", f"service control policies: {error_code(e)}", error_kind(e))
             return [], "not_readable"
 
     def analyze_details(
@@ -430,54 +438,49 @@ class IAMAnalyzer(BaseScanner):
         self, role: dict[str, Any], statements: list[dict[str, Any]], account_id: str
     ) -> None:
         name, arn, kind = role["RoleName"], role["Arn"], "AWS::IAM::Role"
+        public = access(statements, ASSUME_ROLE, OUTSIDER)
+        if public:
+            self._add(
+                "IAM-TRUST-WILDCARD",
+                Severity.CRITICAL if public == "yes" else Severity.MEDIUM,
+                "Role Trusts Every AWS Account",
+                f"Any AWS principal can assume role {name}"
+                + (" if a condition is met" if public == "conditional" else ""),
+                name,
+                kind,
+                arn,
+                "Name the trusted accounts or roles in the trust policy",
+            )
+        foreign = sorted(_unlimited_accounts(statements) - {account_id})
+        if foreign:
+            self._add(
+                "IAM-CROSS-ACCOUNT-NO-CONDITION",
+                Severity.MEDIUM,
+                "Cross-Account Trust Without Conditions",
+                f"Role {name} trusts account {', '.join(foreign)} without a condition "
+                "that limits the caller",
+                name,
+                kind,
+                arn,
+                "Require an ExternalId or an organization ID",
+                external_accounts=foreign,
+            )
         for statement in statements:
-            if statement.get("Effect") != "Allow":
-                continue
             principal = statement.get("Principal")
-            condition = statement.get("Condition")
-            mapping = principal if isinstance(principal, dict) else {"AWS": principal}
-            names = [str(p) for p in as_list(mapping.get("AWS"))]
-            if "*" in names or "NotPrincipal" in statement:
+            if statement.get("Effect") != "Allow" or not isinstance(principal, dict):
+                continue
+            providers = [str(p) for p in as_list(principal.get("Federated"))]
+            if any(map(_is_github, providers)) and not _limits_github(statement.get("Condition")):
                 self._add(
-                    "IAM-TRUST-WILDCARD",
-                    Severity.MEDIUM if condition else Severity.CRITICAL,
-                    "Role Trusts Every AWS Account",
-                    f"Any AWS principal can assume role {name}"
-                    + (" if the condition is met" if condition else ""),
+                    "IAM-TRUST-GITHUB-OIDC",
+                    Severity.CRITICAL,
+                    "Role Trusts Every GitHub Repository",
+                    f"Role {name} trusts GitHub Actions without limiting the repository",
                     name,
                     kind,
                     arn,
-                    "Name the trusted accounts or roles in the trust policy",
+                    "Add a condition on the sub claim, such as repo:ORG/REPO:*",
                 )
-            accounts = {
-                p.split(":")[4] if p.startswith("arn:") and p.count(":") >= 5 else p for p in names
-            }
-            foreign = sorted(a for a in accounts if a.isdigit() and a != account_id)
-            if foreign and not condition:
-                self._add(
-                    "IAM-CROSS-ACCOUNT-NO-CONDITION",
-                    Severity.MEDIUM,
-                    "Cross-Account Trust Without Conditions",
-                    f"Role {name} trusts account {', '.join(foreign)} without a condition",
-                    name,
-                    kind,
-                    arn,
-                    "Require an ExternalId or an organization ID",
-                    external_accounts=foreign,
-                )
-            providers = [str(p) for p in as_list(mapping.get("Federated"))]
-            if any("token.actions.githubusercontent.com" in p for p in providers):
-                if not _limits_github(condition):
-                    self._add(
-                        "IAM-TRUST-GITHUB-OIDC",
-                        Severity.CRITICAL,
-                        "Role Trusts Every GitHub Repository",
-                        f"Role {name} trusts GitHub Actions without limiting the repository",
-                        name,
-                        kind,
-                        arn,
-                        "Add a condition on the sub claim, such as repo:ORG/REPO:*",
-                    )
 
     def _check_unused_role(self, role: dict[str, Any]) -> None:
         last = role.get("RoleLastUsed", {}).get("LastUsedDate")
@@ -600,6 +603,9 @@ class IAMAnalyzer(BaseScanner):
 
 
 def _statements(document: Any) -> list[dict[str, Any]]:
+    """Statements of a policy document. boto3 decodes it, other sources may not."""
+    if isinstance(document, str):
+        document = json.loads(urllib.parse.unquote(document))
     if not isinstance(document, dict):
         return []
     return [s for s in as_list(document.get("Statement")) if isinstance(s, dict)]
@@ -607,7 +613,51 @@ def _statements(document: Any) -> list[dict[str, Any]]:
 
 def _customer_managed(entity: dict[str, Any]) -> list[str]:
     arns = [p["PolicyArn"] for p in entity.get("AttachedManagedPolicies", [])]
-    return [a for a in arns if not a.startswith("arn:aws:iam::aws:")]
+    return [a for a in arns if ":iam::aws:" not in a]  # every partition
+
+
+def _account_of(principal: str) -> str:
+    """The account in a principal of a trust policy, or an empty string."""
+    account = principal.split(":")[4] if principal.count(":") >= 5 else principal
+    return account if account.isdigit() else ""
+
+
+def _unlimited_accounts(statements: list[dict[str, Any]]) -> set[str]:
+    """Accounts that may assume a role without a condition that limits the caller."""
+    result = set()
+    for statement in statements:
+        principal = statement.get("Principal")
+        if statement.get("Effect") != "Allow" or not isinstance(principal, dict):
+            continue
+        for named in map(str, as_list(principal.get("AWS"))):
+            account = _account_of(named)
+            if not account:
+                continue
+            context = {
+                "aws:principalaccount": account,
+                "aws:principalisawsservice": "false",
+                "aws:securetransport": "true",
+            }
+            if named.startswith("arn:") and not named.endswith(":root"):
+                context["aws:principalarn"] = named
+
+            def concerns(other: dict[str, Any], named: str = named, account: str = account) -> bool:
+                names = other.get("Principal")
+                listed = as_list(names.get("AWS")) if isinstance(names, dict) else []
+                whole = [
+                    n for n in listed if str(n) == account or str(n).endswith(f"{account}:root")
+                ]
+                return named in listed or bool(whole) or names_everyone(other)
+
+            if access(statements, ASSUME_ROLE, context, concerns) == "yes":
+                result.add(account)
+    return result
+
+
+def _is_github(provider: str) -> bool:
+    """The provider of GitHub Actions, not one whose name only contains that name."""
+    host = provider.partition("oidc-provider/")[2].split("/")[0]
+    return host.lower() == "token.actions.githubusercontent.com"
 
 
 _GITHUB = "token.actions.githubusercontent.com:"

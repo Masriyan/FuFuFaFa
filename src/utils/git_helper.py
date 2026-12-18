@@ -16,6 +16,14 @@ from src.core.logger import get_logger
 
 logger = get_logger(__name__)
 
+_SAFE_CONFIG = {
+    "core.fsmonitor": "false",
+    "core.hooksPath": os.devnull,
+    "diff.external": "",
+    "core.sshCommand": "false",
+    "core.pager": "cat",
+}
+
 _SCP_URL = re.compile(r"^[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+:[^\s]+$")
 
 
@@ -56,6 +64,29 @@ def credential_environment(url: str, token: str) -> dict[str, str]:
         f"GIT_CONFIG_KEY_{first + 1}": f"credential.https://{parts.netloc}.helper",
         f"GIT_CONFIG_VALUE_{first + 1}": script,
     }
+
+
+def untrusted_repository_environment() -> dict[str, str]:
+    """
+    Git settings for reading a repository whose .git/config may come from an attacker.
+
+    core.fsmonitor names a program that commands such as diff-tree start. A partial clone
+    fetches missing objects by itself, and then starts programs named in the remote. Both
+    are switched off here, because the environment wins over the repository.
+    """
+    first = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+    environment = {
+        "GIT_CONFIG_COUNT": str(first + len(_SAFE_CONFIG)),
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "",  # older versions of git do not know GIT_NO_LAZY_FETCH
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "",
+    }
+    for i, (key, value) in enumerate(_SAFE_CONFIG.items(), first):
+        environment[f"GIT_CONFIG_KEY_{i}"] = key
+        environment[f"GIT_CONFIG_VALUE_{i}"] = value
+    return environment
 
 
 class GitHelper:
@@ -105,6 +136,7 @@ class GitHelper:
         if self._repo is None:
             try:
                 self._repo = Repo(self.path)
+                self._repo.git.update_environment(**untrusted_repository_environment())
             except (InvalidGitRepositoryError, NoSuchPathError):
                 raise GitError(f"Not a valid Git repository: {self.path}") from None
         return self._repo

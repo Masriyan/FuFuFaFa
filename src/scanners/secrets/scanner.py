@@ -136,6 +136,7 @@ class SecretScanner(BaseScanner):
         exclude_patterns: Optional[list[str]] = None,
         use_entropy: bool = True,
         show_progress: bool = True,
+        use_ignores: Optional[bool] = None,
     ):
         """
         Args left as None use the configured defaults.
@@ -150,6 +151,9 @@ class SecretScanner(BaseScanner):
             exclude_patterns: Extra globs to skip
             use_entropy: Report random-looking strings that match no rule
             show_progress: Show a progress bar
+            use_ignores: Honour .fufufafaignore and "fufufafa:ignore" comments of the target.
+                None: yes for local paths, no for git URLs, because the owner of the
+                repository could hide everything
         """
         super().__init__()
         settings = get_settings()
@@ -171,6 +175,8 @@ class SecretScanner(BaseScanner):
             load_rules(rules_path or settings.secret_rules_path) if rules is None else rules,
             threshold if use_entropy else None,
         )
+        self.use_ignores = use_ignores
+        self._rules_path = rules_path or settings.secret_rules_path
         self._ignored: list[str] = []
         self._stats: dict[str, int] = {}
 
@@ -186,6 +192,7 @@ class SecretScanner(BaseScanner):
             "files_scanned": 0,
             "files_skipped_binary": 0,
             "files_excluded": 0,
+            "files_ignored_by_target": 0,
             "directories_excluded": 0,
             "commits_scanned": 0,
             "bytes_scanned": 0,
@@ -206,7 +213,9 @@ class SecretScanner(BaseScanner):
                 if (root / ".git").exists():
                     helper = GitHelper(str(root))
 
-            self._ignored = self._read_ignore_file(root)
+            honour = not is_git_url(target) if self.use_ignores is None else self.use_ignores
+            self._detector.inline_ignores = honour
+            self._ignored = self._read_ignore_file(root) if honour else []
             current = self._scan_files(root)
             historic: list[Finding] = []
             history = self._history_status(root, helper)
@@ -224,6 +233,11 @@ class SecretScanner(BaseScanner):
                     "history": history,
                     "rules_active": self._detector.rule_count,
                     "suppressed_inline": self._detector.suppressed,
+                    "ignores_used": honour,
+                    "checks": self._checks(),
+                    "excludes": sorted(self.exclude_patterns),
+                    "ignored": sorted(self._ignored),
+                    "limitations": self._limitations(root, honour),
                 },
             )
             log.end(result.total_findings, len(result.errors))
@@ -235,6 +249,15 @@ class SecretScanner(BaseScanner):
         finally:
             if helper is not None:
                 helper.cleanup()
+
+    def _checks(self) -> list[str]:
+        """What was searched for. A baseline uses it to tell "fixed" from "not looked for"."""
+        checks = ["patterns"]
+        if self._detector.entropy_threshold is not None:
+            checks.append(f"entropy {self._detector.entropy_threshold}")
+        if self._rules_path:
+            checks.append(f"rules {Path(self._rules_path).name}")
+        return checks
 
     def _history_status(self, root: Path, helper: Optional[GitHelper]) -> str:
         """Say in the result whether the history was part of the scan, and why not."""
@@ -255,21 +278,51 @@ class SecretScanner(BaseScanner):
         path = root / IGNORE_FILE
         if not root.is_dir() or not path.is_file():
             return []
-        lines = (ln.strip() for ln in path.read_text(encoding="utf-8").splitlines())
+        try:
+            lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines()]
+        except (OSError, UnicodeDecodeError) as e:
+            self.add_error("files", f"{IGNORE_FILE} was not used: {type(e).__name__}")
+            return []
         return [ln for ln in lines if ln and not ln.startswith("#")]
 
-    def _is_excluded(self, relative: str) -> bool:
-        """Check a path relative to the scan root."""
+    def _limitations(self, root: Path, honour: bool) -> list[str]:
+        """What the target itself has left out of the scan."""
+        if not honour:
+            return (
+                [f"The {IGNORE_FILE} of the target was not used. Use --ignores if you trust it"]
+                if (root / IGNORE_FILE).is_file()
+                else []
+            )
+        files, lines = self._stats["files_ignored_by_target"], self._detector.suppressed
+        if not files and not lines:
+            return []
+        return [
+            f"The target hides {files} files or directories with {IGNORE_FILE} and {lines} "
+            'findings with "fufufafa:ignore". Use --no-ignores for code that you do not trust'
+        ]
+
+    @staticmethod
+    def _matches(relative: str, patterns: list[str]) -> bool:
         parts = relative.split("/")
-        if any(part in DEFAULT_EXCLUDED_DIRS for part in parts[:-1]):
-            return True
-        for pattern in (*self.exclude_patterns, *self._ignored):
-            pattern = pattern.rstrip("/")
+        for pattern in (p.rstrip("/") for p in patterns):
             if fnmatch(relative, pattern) or any(fnmatch(part, pattern) for part in parts):
                 return True
             if fnmatch(relative, pattern + "/*"):
                 return True
-        return Path(relative).suffix.lower() in BINARY_SUFFIXES
+        return False
+
+    def _is_excluded(self, relative: str) -> bool:
+        """Check a path relative to the scan root."""
+        if any(part in DEFAULT_EXCLUDED_DIRS for part in relative.split("/")[:-1]):
+            return True
+        if self._matches(relative, self.exclude_patterns):
+            return True
+        if Path(relative).suffix.lower() in BINARY_SUFFIXES:
+            return True
+        if self._ignored and self._matches(relative, self._ignored):
+            self._stats["files_ignored_by_target"] += 1
+            return True
+        return False
 
     def _walk(self, root: Path) -> Iterator[tuple[Path, str]]:
         if root.is_file():

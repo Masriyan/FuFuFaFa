@@ -31,16 +31,23 @@ from src.scanners.attack_path.model import (
 from src.scanners.aws_cloud.scanner import (
     ADMIN_PORTS,
     SENSITIVE_PORTS,
-    error_code,
-    error_kind,
+    active_blocks,
     is_internet,
-    is_public_principal,
+    public_access_block,
+    public_grants,
+    resolve_prefix_lists,
 )
 from src.scanners.base import BaseScanner, Finding, Severity
 from src.scanners.iam_analyzer.analyzer import IAMAnalyzer
-from src.scanners.iam_analyzer.conditions import as_list, evaluate
-from src.scanners.iam_analyzer.graph import ADMIN, IAMGraph, Principal, covers_action, decide
-from src.utils.aws_boto_helper import AWSClient
+from src.scanners.iam_analyzer.conditions import as_list
+from src.scanners.iam_analyzer.graph import ADMIN, IAMGraph, Principal, decide
+from src.scanners.iam_analyzer.public import (
+    OUTSIDER,
+    access,
+    function_access,
+    is_public_principal,
+)
+from src.utils.aws_boto_helper import AWSClient, error_code, error_kind, partition_of
 
 SENSITIVE_TAGS = {"dataclassification", "data-classification", "classification", "sensitivity"}
 SENSITIVE_VALUES = {"confidential", "restricted", "sensitive", "secret", "pii", "phi", "high"}
@@ -123,6 +130,7 @@ class AttackPathScanner(BaseScanner):
             metadata={
                 "account_id": self._account_id,
                 "regions": regions,
+                "all_regions": self.regions is None,
                 "nodes": len(self.graph.nodes),
                 "relations": sum(map(len, self.graph.relations.values())),
                 "attack_paths": paths,
@@ -192,10 +200,7 @@ class AttackPathScanner(BaseScanner):
 
     def _read_instances(self, region: str, profiles: dict[str, str]) -> None:
         ec2 = self.aws.get_client("ec2", region)
-        groups = {
-            g["GroupId"]: g
-            for g in self.aws.paginate(ec2, "describe_security_groups", "SecurityGroups")
-        }
+        groups = self._security_groups(ec2, region)
         public = _public_subnets(
             list(self.aws.paginate(ec2, "describe_route_tables", "RouteTables"))
         )
@@ -203,12 +208,10 @@ class AttackPathScanner(BaseScanner):
             for item in reservation.get("Instances", []):
                 if item.get("State", {}).get("Name") in ("terminated", "shutting-down"):
                     continue
-                partition = "aws"
                 profile = item.get("IamInstanceProfile", {}).get("Arn")
-                if profile:
-                    partition = profile.split(":")[1]
                 arn = (
-                    f"arn:{partition}:ec2:{region}:{self._account_id}:instance/{item['InstanceId']}"
+                    f"arn:{partition_of(region)}:ec2:{region}:{self._account_id}"
+                    f":instance/{item['InstanceId']}"
                 )
                 options = item.get("MetadataOptions", {})
                 imdsv1 = (
@@ -255,6 +258,14 @@ class AttackPathScanner(BaseScanner):
                         + (", IMDSv1 is enabled" if imdsv1 else ", IMDSv2 only"),
                     )
 
+    def _security_groups(self, ec2: Any, region: str) -> dict[str, dict[str, Any]]:
+        groups = self.aws.paginate(ec2, "describe_security_groups", "SecurityGroups")
+
+        def failed(e: Exception) -> None:
+            self.add_error("ec2", f"prefix list: {error_code(e)}", error_kind(e), region)
+
+        return {g["GroupId"]: g for g in resolve_prefix_lists(self.aws, ec2, groups, failed)}
+
     def _read_functions(self, region: str) -> None:
         client = self.aws.get_client("lambda", region)
         for item in self.aws.paginate(client, "list_functions", "Functions"):
@@ -271,23 +282,16 @@ class AttackPathScanner(BaseScanner):
             if error_code(e) == "ResourceNotFoundException":
                 return
             raise
-        for statement in as_list(policy.get("Statement")):
-            condition = statement.get("Condition") or {}
-            url = condition.get("StringEquals", {}).get("lambda:FunctionUrlAuthType") == "NONE"
-            if (
-                statement.get("Effect") == "Allow"
-                and is_public_principal(statement.get("Principal"))
-                and (url or not condition)
-            ):
-                self._relate(
-                    INTERNET,
-                    arn,
-                    "can invoke",
-                    "lambda:GetPolicy",
-                    detail="public function URL" if url else "resource policy allows everyone",
-                    requires="a vulnerability in the code of the function",
-                )
-                return
+        public, url = function_access(as_list(policy.get("Statement")))
+        if public == "yes":
+            self._relate(
+                INTERNET,
+                arn,
+                "can invoke",
+                "lambda:GetPolicy",
+                detail="public function URL" if url else "resource policy allows everyone",
+                requires="a vulnerability in the code of the function",
+            )
 
     def _read_databases(self, region: str) -> None:
         client = self.aws.get_client("rds", region)
@@ -295,10 +299,7 @@ class AttackPathScanner(BaseScanner):
         if not databases:
             return
         ec2 = self.aws.get_client("ec2", region)
-        groups = {
-            g["GroupId"]: g
-            for g in self.aws.paginate(ec2, "describe_security_groups", "SecurityGroups")
-        }
+        groups = self._security_groups(ec2, region)
         for item in databases:
             arn = item["DBInstanceArn"]
             self.graph.add(
@@ -329,10 +330,18 @@ class AttackPathScanner(BaseScanner):
 
     def _read_buckets(self) -> None:
         s3 = self.aws.get_client("s3")
+        account: Optional[dict[str, bool]] = None
+        try:
+            account = public_access_block(
+                self.aws.get_client("s3control"), AccountId=self._account_id
+            )
+        except (ClientError, BotoCoreError) as e:
+            self.add_error("s3", f"account public access block: {error_code(e)}", error_kind(e))
         for bucket in s3.list_buckets().get("Buckets", []):
-            self._guard_resource("s3", None, self._read_bucket, s3, bucket["Name"])
+            self._guard_resource("s3", None, self._read_bucket, s3, bucket["Name"], account)
 
-    def _read_bucket(self, s3: Any, name: str) -> None:
+    def _read_bucket(self, s3: Any, name: str, account: Optional[dict[str, bool]]) -> None:
+        """``account`` holds the public access block of the account, or None if unknown."""
         arn = f"arn:{self._partition()}:s3:::{name}"
 
         def optional(call: Callable[..., Any], *codes: str) -> dict[str, Any]:
@@ -347,15 +356,37 @@ class AttackPathScanner(BaseScanner):
         policy = optional(s3.get_bucket_policy, "NoSuchBucketPolicy").get("Policy")
         statements = as_list(json.loads(policy).get("Statement")) if policy else []
         self.graph.add(Node(arn, "s3_bucket", name, None, _classify(tags), {"policy": statements}))
-        # AWS takes the public access block of the bucket and the account into account here.
-        if policy and s3.get_bucket_policy_status(Bucket=name)["PolicyStatus"].get("IsPublic"):
-            self._relate(
-                INTERNET,
-                arn,
-                "has access to",
-                "s3:GetBucketPolicyStatus",
-                detail="AWS rates the bucket policy as public",
-            )
+        active = active_blocks(account, public_access_block(s3, Bucket=name))
+        unknown = () if account is not None else ("public access block of the account",)
+        if policy and not active["RestrictPublicBuckets"]:
+            if s3.get_bucket_policy_status(Bucket=name)["PolicyStatus"].get("IsPublic"):
+                self._relate(
+                    INTERNET,
+                    arn,
+                    "has access to",
+                    "s3:GetBucketPolicyStatus, s3:GetBucketPublicAccessBlock",
+                    0.5 if unknown else 1.0,
+                    INFERRED if unknown else OBSERVED,
+                    detail="AWS rates the bucket policy as public",
+                    unknown=unknown,
+                )
+        if not active["IgnorePublicAcls"]:
+            grants = public_grants(s3, name)
+            if grants:
+                # A bucket ACL alone gives the list of objects, not their content. With
+                # FULL_CONTROL or WRITE_ACP an outsider can change that.
+                takeover = bool({"FULL_CONTROL", "WRITE_ACP"} & set(grants))
+                missing = unknown if takeover else (*unknown, "ACLs of the objects")
+                self._relate(
+                    INTERNET,
+                    arn,
+                    "has access to",
+                    "s3:GetBucketAcl, s3:GetBucketPublicAccessBlock",
+                    0.5 if missing else 1.0,
+                    INFERRED if missing else OBSERVED,
+                    detail=f"the bucket ACL gives {', '.join(grants)} to everyone",
+                    unknown=missing,
+                )
 
     def _partition(self) -> str:
         for node in self.graph.nodes.values():
@@ -480,9 +511,12 @@ class AttackPathScanner(BaseScanner):
 
     def _report_paths(self) -> int:
         count = 0
+        to_admin = self.graph.paths_to(ADMIN)
         for first in self.graph.relations.get(INTERNET, []):
             reached = {first.target: [first]}
-            for target, path in self.graph.reachable(first.target, [ADMIN]).items():
+            chain = to_admin.get(first.target)
+            onward = {ADMIN: chain()} if chain else self.graph.reachable(first.target)
+            for target, path in onward.items():
                 reached[target] = [first, *path]
             reached.pop(INTERNET, None)
             if ADMIN in reached:
@@ -512,12 +546,12 @@ class AttackPathScanner(BaseScanner):
         for node in list(self.graph.nodes.values()):
             if node.kind not in ("iam_user", "iam_role") or node.properties.get("admin"):
                 continue
-            chain = self.graph.reachable(node.id, [ADMIN]).get(ADMIN)
-            if chain and any(
-                self.graph.nodes[r.target].kind in ("ec2_instance", "lambda_function")
-                for r in chain
+            chain = to_admin.get(node.id)
+            path = chain() if chain else []
+            if any(
+                self.graph.nodes[r.target].kind in ("ec2_instance", "lambda_function") for r in path
             ):
-                self._report(chain, "admin")
+                self._report(path, "admin")
                 count += 1
         return count
 
@@ -690,12 +724,19 @@ def _is_public_subnet(
 
 
 def _trusts_everyone(role: Principal) -> bool:
-    return any(
-        s.get("Effect") == "Allow"
-        and covers_action(s, "sts:AssumeRole")
-        and is_public_principal(s.get("Principal"))
-        and evaluate(s.get("Condition"), {}) is True
-        for s in role.trust
+    return access(role.trust, ["sts:AssumeRole"], OUTSIDER) == "yes"
+
+
+def _concerns(statement: dict[str, Any], p: Principal) -> bool:
+    """Does a statement of a resource policy apply to this identity of the same account?"""
+    own = {p.arn, p.account, f"arn:{p.partition}:iam::{p.account}:root"}
+    if "NotPrincipal" in statement:
+        excluded = statement["NotPrincipal"]
+        listed = as_list(excluded.get("AWS")) if isinstance(excluded, dict) else [excluded]
+        return not own & set(listed)
+    principal = statement.get("Principal")
+    return is_public_principal(principal) or bool(
+        isinstance(principal, dict) and own & set(as_list(principal.get("AWS")))
     )
 
 
@@ -707,15 +748,7 @@ def _can_read(p: Principal, bucket: Node) -> Optional[str]:
             if str(pattern).startswith(f"{bucket.id}/"):
                 objects.add(str(pattern).replace("*", "x"))
     policy = bucket.properties["policy"]
-    denies = [
-        s
-        for s in policy
-        if s.get("Effect") == "Deny"
-        and (
-            is_public_principal(s.get("Principal"))
-            or p.arn in as_list((s.get("Principal") or {}).get("AWS"))
-        )
-    ]
+    denies = [s for s in policy if s.get("Effect") == "Deny" and _concerns(s, p)]
     best = None
     for item in sorted(objects):
         answer = p.allows("s3:GetObject", item)

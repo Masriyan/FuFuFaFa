@@ -12,6 +12,7 @@ import re
 import secrets
 from bisect import bisect_right, insort
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import Any, Optional
 
 from src.core.rules_engine import CustomRule
@@ -116,6 +117,7 @@ class SecretDetector:
         """``entropy_threshold=None`` switches entropy analysis off."""
         self.entropy_threshold = entropy_threshold
         self.suppressed = 0
+        self.inline_ignores = True  # honour "fufufafa:ignore" comments in the text
         self._no_entropy = _as_rule("", NO_ENTROPY_FILES)
         # Built-in patterns and YAML rules are evaluated in the same way.
         self._rules: list[tuple[CustomRule, str]] = [(r, r.id.lower()) for r in rules if r.enabled]
@@ -147,12 +149,19 @@ class SecretDetector:
 
         newlines = [i for i, c in enumerate(text) if c == "\n"]
         spans = sorted((c.start, c.end) for c in candidates)
+        # Highest end up to each span: finds the first span that matters without a full search.
+        ends = list(accumulate((end for _, end in spans), max))
+        marked: dict[int, bool] = {}
         findings = []
         for c in sorted(self._resolve(candidates), key=lambda c: c.start):
             line = bisect_right(newlines, c.start - 1)
             line_start = newlines[line - 1] + 1 if line else 0
             line_end = newlines[line] if line < len(newlines) else len(text)
-            if IGNORE_MARKER in text[line_start:line_end]:
+            if line not in marked:  # one line can hold thousands of candidates
+                marked[line] = self.inline_ignores and (
+                    text.find(IGNORE_MARKER, line_start, line_end) >= 0
+                )
+            if marked[line]:
                 self.suppressed += 1
                 continue
             value = text[c.start : c.end]
@@ -160,9 +169,10 @@ class SecretDetector:
                 "secret_type": c.secret_type,
                 "matched_value": mask_secret(value),
                 "secret_check": secret_check(value),
-                "line_content": _redact(text, line_start, line_end, spans, c.start),
+                "line_content": _shown(text, line_start, c.start),
+                # Goes into the fingerprint only, so baselines from 0.3.0 stay valid.
+                "discriminator": _redact(text, line_start, line_end, spans, ends, c.start),
             }
-            metadata["discriminator"] = metadata["line_content"]
             if c.entropy is not None:
                 metadata["entropy"] = round(c.entropy, 2)
             findings.append(
@@ -249,13 +259,22 @@ def _as_rule(pattern: str, files: list[str]) -> CustomRule:
     return CustomRule("", "", pattern, Severity.INFO, "", "", file_patterns=files)
 
 
-def _redact(text: str, start: int, end: int, spans: list[tuple[int, int]], focus: int) -> str:
-    """The line with every candidate secret on it masked, shortened around the finding."""
+def _redact(
+    text: str, start: int, end: int, spans: list[tuple[int, int]], ends: list[int], focus: int
+) -> str:
+    """
+    The line with every candidate secret on it masked, shortened around the finding.
+
+    Never show this: a password next to the finding that no rule knows is still in it.
+    """
     start = max(start, focus - MAX_CONTEXT)
     end = min(end, focus + MAX_CONTEXT)
     out, pos = [], start
-    for s, e in spans:
-        if e <= pos or s >= end:
+    for i in range(bisect_right(ends, start), len(spans)):
+        s, e = spans[i]
+        if s >= end:
+            break
+        if e <= pos:
             continue
         out.append(text[pos : max(pos, s)])
         out.append("********")
@@ -263,3 +282,17 @@ def _redact(text: str, start: int, end: int, spans: list[tuple[int, int]], focus
     if pos < end:
         out.append(text[pos:end])
     return "".join(out).strip()
+
+
+# The name that a value is assigned to, directly before it: password = "
+_ASSIGNED = re.compile(
+    r"""(?:^|[\s{\[(,;<])(["']?[A-Za-z_][\w.-]{0,63}["']?\s{0,8}(?:=>|:=|=|:)\s{0,8}"""
+    r"""(?:(?:Bearer|Basic|token)\s)?["'`]?)\Z""",
+    re.IGNORECASE,
+)
+
+
+def _shown(text: str, line_start: int, start: int) -> str:
+    """The masked secret and the name it is assigned to. Nothing else from the line."""
+    name = _ASSIGNED.search(text[max(line_start, start - MAX_CONTEXT) : start])
+    return (name[1] if name else "") + "********"

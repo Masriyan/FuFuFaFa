@@ -29,6 +29,8 @@ FINDING_FIELDS = (
     "confidence",
 )
 
+EXTRA_FIELDS = ("finding_id", "category", "account_id", "region", "impact", "evidence")
+
 
 @asynccontextmanager
 async def get_session() -> AsyncIterator[AsyncSession]:
@@ -66,7 +68,11 @@ async def save_scan(results: dict[str, Any]) -> int:
         errors=results["errors"],
         details=results["metadata"],
         findings=[
-            FindingRecord(**{k: f.get(k) for k in FINDING_FIELDS}, details=f.get("metadata") or {})
+            FindingRecord(
+                **{k: f.get(k) for k in FINDING_FIELDS},
+                # These have no column of their own: there are no migrations.
+                details={**(f.get("metadata") or {}), **{k: f.get(k) for k in EXTRA_FIELDS}},
+            )
             for f in results["findings"]
         ],
     )

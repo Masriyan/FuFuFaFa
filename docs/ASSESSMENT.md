@@ -69,6 +69,33 @@ State at the start: 572 tests passed on Python 3.10, 3.12, 3.14 and 3.15; black,
 | A35 | `container/scanner.py` | `bash <(curl ...)` and `sh -c "$(curl ...)"` were missed | Benchmark | `test_bad_line` |
 | A36 | Dependency of the extra `iac` | **Open.** Checkov 3.4.15 requires `asteval==1.0.6`. Two advisories, one of them a complete sandbox escape (GHSA-9w56-46f6-3qhx, fixed in 1.0.9). Checkov evaluates expressions of the scanned files with it, so untrusted Terraform may run code. Not reproduced. Also affected: `orjson` 3.13.0 and `ecdsa` 0.19.2, both without a fixed version. The first audit missed this, because Checkov was not installed in that environment | Audit of the image | `test_command`: no credentials in the environment of Checkov |
 
+## Found by the review after the work
+
+An independent review of the finished code found these. The tests fail on the code before the correction.
+
+| ID | Where | Defect | Test |
+|---|---|---|---|
+| A37 | `utils/git_helper.py` | **Security.** `core.fsmonitor` in the `.git/config` of the scanned directory ran a program. The remote of a partial clone did too | `test_configuration_runs_no_program`, `test_missing_objects_are_not_fetched` |
+| A38 | `iam_analyzer/analyzer.py` | Trust in `*` was critical although a `Deny` limited it to the organization | `test_who_is_really_everyone` |
+| A39 | `iam_analyzer/analyzer.py` | Any condition, even `aws:SecureTransport`, hid a cross-account trust | `test_condition_must_limit_the_foreign_account` |
+| A40 | `secrets/scanner.py` | The scanned repository could hide its secrets without notice | `test_git_url_cannot_hide_findings`, `test_target_cannot_hide_findings_in_silence` |
+| A41 | `secrets/detector.py` | **Security.** Other passwords on the line of a finding were written to the results | `test_rest_of_the_line_is_not_shown` |
+| A42 | `attack_path/scanner.py` | S3 Block Public Access and public ACLs were ignored | `test_public_access_block_wins_over_policy_and_acl`, `test_public_acl` |
+| A43 | `attack_path/model.py` | A short conditional path hid a longer certain one, which lowered the severity | `test_conditional_shortcut_does_not_hide_a_certain_chain` |
+| A44 | `aws_cloud/scanner.py` | Function URLs limited to an organization were public | `test_public_function_url` |
+| A45 | `attack_path, secrets/detector.py` | Quadratic time: 78 s for 1,000 roles and 500 buckets, 24 s for a line of 1 MB | `test_large_account_is_fast`, `test_time_grows_with_the_size_only` |
+| A46 | `core/baseline.py` | A smaller scan reported the rest as fixed and dropped its entries | `test_smaller_scan_fixes_nothing`, `test_hidden_findings_are_not_fixed` |
+| A47 | `aws_cloud/scanner.py` | Wrong S3 ARNs in GovCloud and China, so a correct TLS policy was not recognised | `test_s3_in_other_partitions` |
+| A48 | `aws_cloud/scanner.py` | Networks in prefix lists were ignored | `test_security_group_with_a_prefix_list` |
+| A49 | `iam_analyzer/analyzer.py` | Throttled service control policies were no error | `test_throttled_service_control_policies_are_an_error` |
+| A50 | `aws_cloud/scanner.py` | An ignore comment in a Lambda variable hid its secret | `test_lambda_variables_cannot_hide_themselves` |
+| A51 | `iam_analyzer/analyzer.py` | Look-alike hosts counted as the GitHub OIDC provider | `test_github_provider_is_compared_as_a_host` |
+| A52 | `database/session.py` | Account, region, impact and evidence were not saved | `test_save_and_history` |
+| A53 | `pyproject.toml` | Typer 0.12 to 0.15 was allowed, but does not work with a current Click | Lowest versions installed by hand |
+| A54 | `iam_analyzer/analyzer.py` | In GovCloud and China, policies owned by AWS counted as policies that a user can change: false escalation paths | `test_policies_of_aws_cannot_be_changed` |
+
+Open: a file name with a line break is cut off in findings from the git history (GitPython). The secret itself is found.
+
 ## Not defects
 
 Checked and left alone: escaping in all report formats, file modes, masking in logs, retry configuration (adaptive, eight attempts), pagination, the rule loader, webhook signatures, the Docker user, and the separation of scanners from the CLI. The result dictionary as the only contract between scanners and consumers works well, so no new architecture layers are needed.

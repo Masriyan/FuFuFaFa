@@ -100,7 +100,7 @@ fufufafa secret scan https://github.com/org/repo           # private: set FUFUFA
 fufufafa secret scan ./repo --rules ./my-rules.yaml        # add your own rules
 ```
 
-To skip a false positive, add a `fufufafa:ignore` comment to the line. To skip files, list globs in `.fufufafaignore` at the root of the scanned directory. [rules/README.md](rules/README.md) explains the rule format.
+To skip a false positive, add a `fufufafa:ignore` comment to the line. To skip files, list globs in `.fufufafaignore` at the root of the scanned directory. Both are ignored for git URLs, and with `--no-ignores`: use it for code of somebody else. [rules/README.md](rules/README.md) explains the rule format.
 
 ### ☁️ AWS
 

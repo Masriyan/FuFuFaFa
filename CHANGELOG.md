@@ -19,12 +19,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FUFUFAFA_POSTGRES_PASSWORD` has no default value.
 - A crash exits with code 2. It was 1, which means "findings".
 - Existing baselines still work. Write them again to detect replaced secrets and to bind them to an AWS account. Some findings have changed rule or severity and are reported once more.
-- Checkov 3.2.459 or newer is needed for `iac scan`.
+- Checkov 3.2.459 or newer is needed for `iac scan`, and Typer 0.16 or newer for the program.
+- `.fufufafaignore` and `fufufafa:ignore` are not used when a git URL is scanned, because they belong to the author of that repository. `--ignores` turns them on.
+- A role that trusts `*` only inside an organization or account is no longer reported. A condition that does not limit the caller, such as `aws:SecureTransport`, no longer hides a cross-account trust.
+- `--write-baseline` removes an entry only if the new scan was complete and covered at least as much as the old one.
+- Findings for S3 buckets and the root user in GovCloud and China have a corrected ARN, so they are reported once more.
+- `cloud scan` and `cloud attack-paths` need `ec2:GetManagedPrefixListEntries` if a security group uses a prefix list.
 
 ### Known issues
 - Checkov requires a version of `asteval` with a known sandbox escape. Scan untrusted IaC in a container, see [SECURITY.md](SECURITY.md).
 
 ### Security
+- A `.git/config` in the scanned directory could run programs (`core.fsmonitor`, or the remote of a partial clone)
+- Other passwords on the line of a found secret were written to the results
+- A scanned repository could hide its secrets with ignore comments or files without any notice. The result now says what was hidden, and `--no-ignores` shows it
 - Scanning a repository with a prepared `.checkov.yaml` ran code from that repository, and could hide findings
 - The git token was sent to any host in a git URL, was visible in the process list and was stored in the clone
 - `.env` in the current directory could run code through the Checkov settings
@@ -38,12 +46,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Baselines with expiry date and reason (`--baseline-days`). Accepted findings are listed under `suppressed`
 - Compliance: NIST SP 800-53, NIST CSF, ISO 27001, SOC 2 and AWS Well-Architected, as mappings only; reason, evidence and remediation for each control
 - Errors say why (`kind`) and in which `regions`
+- `secret scan --ignores/--no-ignores`
+- Security groups that are open through a prefix list
 - `FUFUFAFA_AWS_EXTERNAL_ID`, `FUFUFAFA_ENV_FILE`
 - Secrets in JDBC URLs, PHP constants, XML settings and `curl -u`; UTF-16 files without a byte order mark; `.vscode` and `.idea`
 - End-of-life operating systems in images (`IMAGE-OS-END-OF-LIFE`); scripts run with `bash <(curl ...)`
 - Benchmarks for accuracy and performance; dependency audit, SBOM and image build in CI; documentation in `docs/`
 
 ### Fixed
+- Trust policies: `Deny` for callers outside the organization was ignored, and any condition at all counted as a limit
+- A GitHub OIDC provider was recognised by a part of its name, so other hosts matched too
+- Escalation paths through policies owned by AWS were reported in GovCloud and China
+- Attack paths ignored S3 Block Public Access and public ACLs, and showed a short conditional path instead of a longer certain one
+- Lambda functions with a URL that is limited to an organization were reported as public
+- A scan of fewer services, regions or files reported the rest as fixed
+- Service control policies that could not be read because of throttling were not an error
+- Account, region, impact and evidence were not saved to the database
+- Secret scans of long lines and attack paths in accounts with many roles took time that grew with the square of the size
 - A replaced key hid the old one in the git history, and was accepted by the baseline of the old one
 - A baseline of one AWS account hid findings of another
 - CIS controls passed although only some regions were scanned, the account had no such resource, the trail recorded no management events, or the result came from `iam analyze`

@@ -45,6 +45,15 @@ With findings *and* an incomplete scan, the code is 1. `status` in the JSON resu
 
 `secret scan` and `cloud scan` also have `--compliance`, see [COMPLIANCE.md](COMPLIANCE.md).
 
+## Ignored secrets
+
+`secret scan` skips lines with `fufufafa:ignore` and the files in `.fufufafaignore`. The author of the code controls both, so they are not used for git URLs. The result lists under `limitations` how much was hidden.
+
+| Option | Meaning |
+|---|---|
+| `--no-ignores` | Report everything. For code of somebody else in a local directory |
+| `--ignores` | Use them for a git URL too |
+
 ## Baselines
 
 ```bash
@@ -64,11 +73,14 @@ An entry can be edited by hand:
 - Writing the baseline again keeps `first_seen` and `reason`.
 - A replaced secret is reported, even if it looks the same when it is masked.
 - A baseline of one AWS account is refused for another one.
-- Baselines of version 0.3.0 still work. They lack the last two protections until they are written again.
+- An entry counts as fixed, and is removed by `--write-baseline`, only if the scan was complete and covered at least the same services, regions, checks, exclusions and ignore settings. The target itself is not compared: use one file for each target.
+- One file can hold several kinds of scan.
+- Baselines of version 0.3.0 still work. They lack the last protections until they are written again.
 
 ## Examples
 
 ```bash
+fufufafa secret scan ./vendor-code --no-ignores
 fufufafa secret scan . --no-history --exclude "docs/*"
 fufufafa cloud scan my-profile --regions eu-west-1 --services s3,ec2 --json
 fufufafa iam analyze --validate --graph iam.mmd

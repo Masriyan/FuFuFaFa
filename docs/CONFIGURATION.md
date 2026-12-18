@@ -47,6 +47,7 @@ The managed policy `SecurityAudit` covers most checks. In addition:
 | Permission | For |
 |---|---|
 | `iam:SimulatePrincipalPolicy` | `--validate` |
+| `ec2:GetManagedPrefixListEntries` | Security groups that use prefix lists |
 | `organizations:DescribeOrganization`, `organizations:ListPoliciesForTarget`, `organizations:DescribePolicy`, `organizations:ListParents` | Service control policies. Only the management account and delegated administrators may read them |
 
 FuFuFaFa only reads. To scan several accounts, run it once for each profile or role.

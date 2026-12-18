@@ -18,22 +18,22 @@
     <img src="https://img.shields.io/pypi/v/fufufafa?style=for-the-badge&color=yellow" alt="PyPI">
   </a>
   <a href="https://www.python.org/">
-    <img src="https://img.shields.io/badge/Python-3.9%2B-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python">
+    <img src="https://img.shields.io/badge/Python-3.10%2B-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python">
   </a>
 </p>
 
 <p align="center">
   <strong>Framework for Unified Flaw & Fault Auditing</strong>
   <br>
-  The ultimate AWS Cloud Security Audit Framework that makes security auditing <i>so easy, you can do it even when you're sleepy!</i> 😴
+  An AWS cloud security audit tool that makes security auditing <i>so easy, you can do it even when you're sleepy!</i> 😴
 </p>
 
 <p align="center">
   <a href="#-key-features">Key Features</a> •
-  <a href="#-how-it-works">How It Works</a> •
   <a href="#-installation">Installation</a> •
   <a href="#-quick-start">Quick Start</a> •
   <a href="#-usage-guide">Usage Guide</a> •
+  <a href="#-cicd">CI/CD</a> •
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
@@ -41,114 +41,48 @@
 
 ## 🌟 Key Features
 
-<table>
-  <tr>
-    <td width="50%">
-      <h3>🔐 Secret Leak Detection</h3>
-      <p>Scan repositories for hardcoded credentials with over 50+ patterns including AWS keys, API tokens, and private keys. Includes Shannon entropy detection.</p>
-    </td>
-    <td width="50%">
-      <h3>☁️ AWS Misconfiguration</h3>
-      <p>Comprehensive checks for S3, EC2, IAM, RDS, Lambda, VPC, and CloudTrail to ensure your cloud infrastructure follows best practices.</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <h3>📜 IaC Scanning</h3>
-      <p>Analyze Terraform, CloudFormation, Serverless, and Kubernetes files for security flaws before deployment using the Checkov engine.</p>
-    </td>
-    <td width="50%">
-      <h3>👤 IAM Permission Analysis</h3>
-      <p>Visualize and analyze IAM permissions to detect privilege escalation paths and overly permissive policies using graph-based mapping.</p>
-    </td>
-  </tr>
-</table>
+| | |
+|---|---|
+| 🔐 **Secrets** | Files, git history of all branches, and git URLs. Built-in patterns, 83 YAML rules (cloud, AI, DevOps, payments including Midtrans and Xendit), and entropy analysis. Secrets are masked in all results |
+| ☁️ **AWS** | Read-only checks for S3, IAM, EC2, RDS, Lambda, VPC, CloudTrail, KMS and GuardDuty in all enabled regions |
+| 👤 **IAM** | Privilege escalation paths across users, groups and roles, risky trust policies, unused roles. Graph export to Mermaid, Graphviz, JSON and Cypher |
+| 📜 **IaC** | Terraform, CloudFormation, Serverless and Kubernetes, using Checkov |
+| 📦 **Containers** | Dockerfiles and Kubernetes manifests; images with Trivy |
+| 📄 **Reports** | JSON, Markdown, HTML and SARIF, with CIS AWS Foundations v5.0.0 and selected PCI DSS v4.0.1 requirements |
 
----
-
-## 🔄 How It Works
-
-FuFuFaFa streamlines your security auditing workflow. Here is the process flow:
-
-```mermaid
-graph TD
-    A[Start Scan] --> B{Select Scan Type}
-    
-    B -->|Secrets| C[Cloning Repository]
-    C --> D[Regex & Entropy Analysis]
-    D --> E[Git History Scan]
-    
-    B -->|Cloud| F[AWS API Calls]
-    F --> G[Resource Enumeration]
-    G --> H[Security Rule Check]
-    
-    B -->|IaC| I[Parse Infrastructure Code]
-    I --> J[Checkov Policy Scan]
-    
-    B -->|IAM| K[Fetch IAM Policies]
-    K --> L[Neo4j Graph Building]
-    L --> M[Privilege Path Analysis]
-    
-    E --> N[Generate Report]
-    H --> N
-    J --> N
-    M --> N
-    
-    N --> O((End))
-    
-    style A fill:#4F46E5,stroke:#333,stroke-width:2px,color:#fff
-    style N fill:#10B981,stroke:#333,stroke-width:2px,color:#fff
-    style O fill:#EF4444,stroke:#333,stroke-width:2px,color:#fff
-```
+**Unknown is not clean.** If a check cannot run, for example because a permission is missing, the scan is marked as incomplete and exits with code 2.
 
 ---
 
 ## 🚀 Installation
 
-### Prerequisites
-
-- **Python 3.9+**
-- **Docker & Docker Compose** (for persistent storage)
-- **AWS CLI** configured (for cloud scanning)
-
-### Quick Install
+You need Python 3.10 or newer, and git.
 
 ```bash
-# 1. Clone the repository
 git clone https://github.com/Masriyan/FuFuFaFa.git
 cd FuFuFaFa
-
-# 2. Set up virtual environment
 python -m venv .venv
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-
-# 3. Install dependencies
-pip install -e ".[dev]"
-
-# 4. Start database services
-docker-compose up -d postgres redis neo4j
-
-# 5. Initialize database
-fufufafa init-db
+pip install ".[iac]"
 ```
+
+| Extra | Adds |
+|---|---|
+| (none) | Secret, cloud, IAM and container scans |
+| `iac` | Checkov, for `iac scan` |
+| `db` | PostgreSQL driver, for `--save` and `history` |
+| `worker` | Celery and Redis, for background scans |
+| `all` | All of the above |
+
+Image scans also need [Trivy](https://trivy.dev).
 
 ---
 
 ## ⚡ Quick Start
 
-Get up and running in seconds!
-
 ```bash
-# 1. Verify installation
-fufufafa --version
-
-# 2. Run a secret scan on a local repo
 fufufafa secret scan ./your-project
-
-# 3. Scan your default AWS profile
-fufufafa cloud scan
-
-# 4. View help for more commands
+fufufafa cloud scan my-aws-profile
 fufufafa --help
 ```
 
@@ -156,64 +90,127 @@ fufufafa --help
 
 ## 📖 Usage Guide
 
-### 🕵️ Secret Scanning
-Find hidden secrets in your code, even deep in git history.
+### 🔐 Secrets
 
 ```bash
-fufufafa secret scan ./target-repo --history
+fufufafa secret scan ./repo                                # files and git history
+fufufafa secret scan ./repo --no-history --exclude "docs/*"
+fufufafa secret scan https://github.com/org/repo           # private: set FUFUFAFA_GIT_TOKEN
+fufufafa secret scan ./repo --rules ./my-rules.yaml        # add your own rules
 ```
-**Options:**
-- `--history`: Scan full git history
-- `--entropy 4.5`: Set custom entropy threshold
-- `--json`: Output results in JSON format
 
-### ☁️ Cloud Auditing
-Audit your AWS environment for security gaps.
+To skip a false positive, add a `fufufafa:ignore` comment to the line. To skip files, list globs in `.fufufafaignore` at the root of the scanned directory. [rules/README.md](rules/README.md) explains the rule format.
+
+### ☁️ AWS
 
 ```bash
-fufufafa cloud scan --profile production --regions us-east-1,us-west-2
+fufufafa cloud scan my-profile --regions us-east-1,ap-southeast-3
+fufufafa cloud scan --services s3,ec2,iam
+fufufafa cloud scan --compliance cis-aws --report html
 ```
-**Options:**
-- `--profile`: Specify AWS CLI profile
-- `--services s3,ec2,iam`: Contextual scanning
-- `--fix`: Attempt auto-remediation (Use with caution!)
 
-### 🏗️ IaC Security
-Shift left by scanning your infrastructure code.
+The AWS managed policy `SecurityAudit` covers most checks. Only controls that FuFuFaFa can check are assessed, so this does not replace a full audit.
+
+### 👤 IAM
 
 ```bash
-fufufafa iac scan ./terraform-files
+fufufafa iam analyze my-profile
+fufufafa iam analyze --graph iam.mmd      # or .dot, .json, .cypher (Neo4j)
 ```
 
-### 🕸️ IAM Analysis
-Visualize permission paths and find dangerous roles.
+Paths are calculated from identity policies, permissions boundaries and role trust policies. Conditions are not evaluated: such paths are reported as high instead of critical. Service control policies are not read.
+
+### 📜 Infrastructure as Code
 
 ```bash
-fufufafa iam analyze --graph
+fufufafa iac scan ./terraform
+fufufafa iac scan ./k8s --framework kubernetes --skip CKV_K8S_43
 ```
-*Note: Requires Neo4j service to be running.*
+
+### 📦 Containers
+
+```bash
+fufufafa container scan ./deploy          # Dockerfiles and Kubernetes manifests
+fufufafa container scan nginx:1.27        # image, needs Trivy
+```
+
+### Options for every scan
+
+| Option | Meaning |
+|---|---|
+| `--json` | Print the result to stdout. Messages go to stderr |
+| `-o FILE` | Write the result as JSON. `fufufafa report FILE -f html` converts it later |
+| `--report FORMATS` | Write `json`, `markdown`, `html` or `sarif` files to `--report-dir` (default `./reports`) |
+| `--fail-on SEVERITY` | `critical`, `high` (default), `medium`, `low`, `info` or `never` |
+| `--write-baseline FILE` | Accept all current findings |
+| `--baseline FILE` | Report only findings that are not accepted |
+| `--save` | Save to the database. `fufufafa history` lists saved scans |
+| `--notify` | Send a summary to Slack, Teams, Discord, PagerDuty or any webhook |
+
+| Exit code | Meaning |
+|---|---|
+| 0 | No finding at or above `--fail-on` |
+| 1 | At least one finding at or above `--fail-on` |
+| 2 | Error, or the scan is incomplete |
+
+Settings come from `FUFUFAFA_*` variables or a `.env` file; see [.env.example](.env.example).
+
+---
+
+## 🔁 CI/CD
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+steps:
+  - uses: actions/checkout@v4
+    with:
+      fetch-depth: 0  # the whole history
+  - uses: actions/setup-python@v5
+    with:
+      python-version: "3.13"
+  - run: pip install git+https://github.com/Masriyan/FuFuFaFa.git
+  - run: fufufafa secret scan . --report sarif --report-dir out
+  - uses: github/codeql-action/upload-sarif@v3
+    if: always()
+    with:
+      sarif_file: out
+```
+
+For an existing project, run `fufufafa secret scan . --write-baseline baseline.json` once, commit the file, and use `--baseline baseline.json` in CI. The baseline holds hashes, not secrets.
+
+---
+
+## 🐳 Docker
+
+```bash
+docker build -t fufufafa .
+docker run --rm -v "$PWD:/work:ro" fufufafa secret scan /work
+```
+
+`docker compose up -d` starts PostgreSQL, Redis and a Celery worker. They are only needed for `--save`, `history` and background scans. Set `FUFUFAFA_POSTGRES_PASSWORD` in `.env` first.
 
 ---
 
 ## 🏗️ Architecture
 
-The FuFuFaFa framework is built for modularity and scalability.
-
 ```mermaid
-C4Context
-    title System Context Diagram for FuFuFaFa
-
-    Person(user, "Security Auditor", "Uses FuFuFaFa to audit cloud security.")
-    System(fufufafa, "FuFuFaFa Framework", "CLI tool for scanning secrets, cloud config, IaC, and IAM.")
-    
-    System_Ext(aws, "AWS Cloud", "Target environment for auditing.")
-    System_Ext(neo4j, "Neo4j Database", "Stores IAM graph relationships.")
-    System_Ext(postgres, "PostgreSQL", "Stores finding results and reports.")
-    
-    Rel(user, fufufafa, "Runs CLI commands")
-    Rel(fufufafa, aws, "Reads configuration via API")
-    Rel(fufufafa, neo4j, "Queries/Updates Graph")
-    Rel(fufufafa, postgres, "Persists Audit Data")
+graph LR
+    CLI[CLI] --> S
+    W[Celery worker] --> S
+    subgraph S[Scanners]
+        S1[secrets]
+        S2[aws_cloud]
+        S3[iam_analyzer]
+        S4[iac]
+        S5[container]
+    end
+    S --> R[Result: findings and errors]
+    R --> O1[Reports]
+    R --> O2[Compliance]
+    R --> O3[Webhook]
+    R --> O4[(PostgreSQL)]
 ```
 
 ---

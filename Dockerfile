@@ -1,49 +1,23 @@
-# Build stage
-FROM python:3.11-slim as builder
+FROM python:3.13-slim AS builder
+WORKDIR /build
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+COPY rules ./rules
+RUN pip wheel --no-cache-dir --wheel-dir /wheels ".[all]"
 
-WORKDIR /app
-
-# Install build dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    libpq-dev \
-    git \
+FROM python:3.13-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels
 
-# Install Python dependencies
-COPY pyproject.toml .
-RUN pip install --no-cache-dir build
-RUN pip wheel --no-cache-dir --wheel-dir /app/wheels .
-
-# Production stage
-FROM python:3.11-slim
-
-WORKDIR /app
-
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpq5 \
-    git \
-    libmagic1 \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy wheels from builder
-COPY --from=builder /app/wheels /wheels
-RUN pip install --no-cache-dir /wheels/*
-
-# Install Checkov for IaC scanning
-RUN pip install --no-cache-dir checkov
-
-# Copy application
-COPY . .
-
-# Create reports directory
-RUN mkdir -p /app/reports
-
-# Set environment
-ENV PYTHONUNBUFFERED=1
-ENV PYTHONDONTWRITEBYTECODE=1
-
-# Default entrypoint
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN useradd --create-home --uid 10001 fufufafa \
+    && mkdir /work && chown fufufafa /work \
+    # Mounted repositories belong to another user, which git refuses by default
+    && git config --system --add safe.directory '*'
+USER fufufafa
+WORKDIR /work
 ENTRYPOINT ["fufufafa"]
 CMD ["--help"]

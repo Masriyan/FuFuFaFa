@@ -1,16 +1,30 @@
-version: '3.8'
+# Needed only for --save, history and the Celery worker. Scans work without it.
+# Set FUFUFAFA_POSTGRES_PASSWORD in .env first.
+
+x-app: &app
+  build: .
+  environment: &app-environment
+    FUFUFAFA_POSTGRES_HOST: postgres
+    FUFUFAFA_POSTGRES_PASSWORD: ${FUFUFAFA_POSTGRES_PASSWORD:?Set it in .env}
+    FUFUFAFA_REDIS_HOST: redis
+  volumes:
+    # The container runs as user 10001, which must be able to read these files
+    - ~/.aws:/home/fufufafa/.aws:ro
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
 
 services:
-  # PostgreSQL Database
   postgres:
     image: postgres:15-alpine
-    container_name: fufufafa-postgres
     environment:
       POSTGRES_USER: fufufafa
-      POSTGRES_PASSWORD: fufufafa_secret
+      POSTGRES_PASSWORD: ${FUFUFAFA_POSTGRES_PASSWORD:?Set it in .env}
       POSTGRES_DB: fufufafa
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -19,12 +33,10 @@ services:
       timeout: 5s
       retries: 5
 
-  # Redis for Celery
   redis:
     image: redis:7-alpine
-    container_name: fufufafa-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -33,82 +45,15 @@ services:
       timeout: 5s
       retries: 5
 
-  # Neo4j Graph Database
-  neo4j:
-    image: neo4j:5-community
-    container_name: fufufafa-neo4j
-    environment:
-      NEO4J_AUTH: neo4j/neo4j_secret
-      NEO4J_PLUGINS: '["apoc"]'
-    ports:
-      - "7474:7474"  # HTTP
-      - "7687:7687"  # Bolt
-    volumes:
-      - neo4j_data:/data
-      - neo4j_logs:/logs
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-
-  # FuFuFaFa Application
+  # docker compose run --rm fufufafa cloud scan
   fufufafa:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: fufufafa-app
-    environment:
-      FUFUFAFA_POSTGRES_HOST: postgres
-      FUFUFAFA_POSTGRES_PORT: 5432
-      FUFUFAFA_POSTGRES_USER: fufufafa
-      FUFUFAFA_POSTGRES_PASSWORD: fufufafa_secret
-      FUFUFAFA_POSTGRES_DB: fufufafa
-      FUFUFAFA_REDIS_HOST: redis
-      FUFUFAFA_REDIS_PORT: 6379
-      FUFUFAFA_NEO4J_URI: bolt://neo4j:7687
-      FUFUFAFA_NEO4J_USER: neo4j
-      FUFUFAFA_NEO4J_PASSWORD: neo4j_secret
-      FUFUFAFA_DEBUG: "false"
-    volumes:
-      - ./reports:/app/reports
-      - ~/.aws:/root/.aws:ro  # Mount AWS credentials
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    stdin_open: true
-    tty: true
+    <<: *app
+    profiles: ["cli"]
 
-  # Celery Worker
   celery-worker:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: fufufafa-worker
-    command: celery -A src.worker.tasks worker --loglevel=info
-    environment:
-      FUFUFAFA_POSTGRES_HOST: postgres
-      FUFUFAFA_POSTGRES_PORT: 5432
-      FUFUFAFA_POSTGRES_USER: fufufafa
-      FUFUFAFA_POSTGRES_PASSWORD: fufufafa_secret
-      FUFUFAFA_POSTGRES_DB: fufufafa
-      FUFUFAFA_REDIS_HOST: redis
-      FUFUFAFA_REDIS_PORT: 6379
-      FUFUFAFA_NEO4J_URI: bolt://neo4j:7687
-      FUFUFAFA_NEO4J_USER: neo4j
-      FUFUFAFA_NEO4J_PASSWORD: neo4j_secret
-    volumes:
-      - ~/.aws:/root/.aws:ro
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+    <<: *app
+    entrypoint: ["celery", "-A", "src.worker.tasks", "worker", "--loglevel=info"]
 
 volumes:
   postgres_data:
   redis_data:
-  neo4j_data:
-  neo4j_logs:

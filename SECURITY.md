@@ -1,34 +1,24 @@
-# Checkov Security Policy
+# Security Policy
 
 ## Supported Versions
 
-We support the latest version of FuFuFaFa. Please update to the most recent release to ensure you have the latest security patches.
-
-| Version | Supported          |
-| ------- | ------------------ |
-| Latest  | :white_check_mark: |
-| < 1.0   | :x:                |
+Only the latest release gets security fixes.
 
 ## Reporting a Vulnerability
 
-We take security seriously. If you discover a security vulnerability within FuFuFaFa, please follow these steps:
+Please do not open a public issue. Use [private vulnerability reporting](https://github.com/Masriyan/FuFuFaFa/security/advisories/new) on GitHub and include:
 
-1.  **Do not open a public issue.** Security vulnerabilities should be handled discreetly to protect users.
-2.  **Email us.** Send a detailed report to security@fufufafa.example.com [Replace with actual email if available, or instruct to use GitHub Security Advisories].
-    *   Include a description of the vulnerability.
-    *   Provide steps to reproduce the issue.
-    *   Attach any relevant proof-of-concept code or screenshots.
-3.  **Wait for a response.** We will acknowledge your report within 48 hours and provide an estimated timeline for a fix.
+- what an attacker can do, and what they need for it
+- steps to reproduce the problem
+- the version (`fufufafa --version`)
 
-## Security Best Practices for Users
+Never include real credentials. If a scan output is needed, check it first.
 
-When using FuFuFaFa, we recommend the following best practices:
+## Using FuFuFaFa Safely
 
-*   **Keep FuFuFaFa updated:** regularly run `pip install --upgrade fufufafa` or pull the latest Docker image.
-*   **Secure your environment:** Ensure the machine running FuFuFaFa is secure and has appropriate access controls.
-*   **Review scan results:** Always verify findings before taking action, especially for automated remediation (if applicable).
-*   **Protect your reports:** Scan reports may contain sensitive information about your infrastructure. Store them securely.
-
-## License
-
-This project is licensed under the MIT License.
+- **Permissions:** scans only read. The AWS managed policy `SecurityAudit` covers most checks. A missing permission is listed as an incomplete check.
+- **Reports are sensitive.** Secrets are masked, but reports still describe your weaknesses. Files are created with mode 0600; do not commit them.
+- **`.env` is read from the current directory.** Do not run FuFuFaFa inside a directory you do not trust. Pass the path as an argument instead.
+- **Custom Checkov checks are code.** `FUFUFAFA_IAC_CUSTOM_RULES_PATH` runs the Python files in that directory.
+- **A clean result is not proof.** It means that the checks that ran found nothing.
+- **Found a real secret?** Revoke it first. Removing it from the code is not enough, because it stays in the git history.

@@ -24,10 +24,10 @@ This project adheres to the [Contributor Covenant Code of Conduct](CODE_OF_CONDU
 
 ### Prerequisites
 
-- **Python 3.9+** 
-- **Docker & Docker Compose** (for running databases)
+- **Python 3.10+**
+- **Docker & Docker Compose** (optional: only to work on the database or the worker)
 - **Git** for version control
-- **AWS CLI** configured (for testing cloud scans)
+- No AWS account is needed. The tests use [moto](https://docs.getmoto.org/)
 
 ### Development Setup
 
@@ -43,16 +43,10 @@ source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 # 3. Install development dependencies
 pip install -e ".[dev]"
 
-# 4. Start required services
-docker-compose up -d postgres redis neo4j
-
-# 5. Initialize the database
-fufufafa init-db
-
-# 6. Install pre-commit hooks
+# 4. Install pre-commit hooks
 pre-commit install
 
-# 7. Verify your setup
+# 5. Verify your setup
 pytest
 ```
 
@@ -182,34 +176,31 @@ pytest --cov=src --cov-report=html
 pytest tests/unit/test_secret_scanner.py -v
 
 # Run tests matching a pattern
-pytest -k "test_s3" -v
+pytest -k "test_s3"
 ```
 
 ### Writing Tests
 
 ```python
-import pytest
-from src.scanners.secrets import SecretScanner
+from tests.samples import aws_key_id
 
-class TestSecretScanner:
-    """Tests for the secret scanning module."""
-    
-    def test_detect_aws_access_key(self):
-        """Should detect AWS access key in code."""
-        scanner = SecretScanner()
-        content = 'AWS_ACCESS_KEY = "AKIAIOSFODNN7EXAMPLE"'
-        
-        findings = scanner.scan_content(content)
-        
-        assert len(findings) == 1
-        assert findings[0].pattern_name == "aws_access_key"
+
+def test_key_in_code():
+    findings = detect(f'key = "{aws_key_id()}"')
+    assert [f.severity.value for f in findings] == ["critical"]
 ```
+
+- **Never write a realistic token in a file**, not even a fake one. GitHub push protection blocks it. Build it at run time, as in `tests/samples.py`.
+- Every rule in `rules/*.yaml` needs a sample in `tests/samples.py`. A test fails if one is missing.
+- Test the corrected version too: a check must stay quiet once the problem is fixed.
+- A check that cannot run must call `add_error()`. Unknown is not clean.
 
 ### Test Categories
 
-- `tests/unit/` - Unit tests for individual functions
-- `tests/integration/` - Integration tests with mocked AWS
-- `tests/e2e/` - End-to-end tests (requires Docker)
+- `tests/unit/` - Detection rules, parsers, reports and the IAM graph
+- `tests/integration/` - AWS scanners with moto, and the command line
+
+See [rules/README.md](rules/README.md) for the rule format.
 
 ---
 

@@ -1,0 +1,7 @@
+[flake8]
+max-line-length = 100
+extend-ignore = E203,W503,E704,E701
+exclude = .git,.venv,venv,build,dist
+per-file-ignores =
+    # Long regular expressions are easier to read unbroken
+    src/scanners/secrets/patterns.py:E501

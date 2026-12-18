@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Actions are pinned to a commit: a tag can be moved. Dependabot updates them.
+env:
+  FUFUFAFA_ENV_FILE: ""
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e ".[dev]"
+      - run: pytest -q
+
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[dev]" build
+      - run: black --check src tests benchmarks
+      - run: isort --check src tests benchmarks
+      - run: flake8 src tests benchmarks
+      - run: mypy src
+      - run: fufufafa rules validate
+      - name: Scan this repository for secrets
+        run: fufufafa secret scan . --no-history --no-entropy
+      - name: The wheel contains the rules
+        run: |
+          python -m build --wheel
+          python -m venv /tmp/wheel
+          /tmp/wheel/bin/pip install dist/*.whl
+          cd /tmp && /tmp/wheel/bin/fufufafa rules validate
+
+  # With real Checkov: stubs cannot show whether the scanned project is kept out.
+  accuracy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[dev,iac]"
+      - run: pytest -q tests/unit/test_iac_container.py
+      - run: python -m benchmarks.accuracy --check
+      - name: Held-out cases, for information
+        run: python -m benchmarks.accuracy --holdout
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.13"
+      - name: Install what users install
+        run: |
+          python -m venv /tmp/app
+          /tmp/app/bin/pip install --upgrade pip
+          /tmp/app/bin/pip install ".[all]"
+          pip install pip-audit cyclonedx-bom
+      - name: Software bill of materials
+        run: cyclonedx-py environment /tmp/app/bin/python --output-file sbom.cdx.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: sbom
+          path: sbom.cdx.json
+      - name: Known vulnerabilities, without Checkov
+        run: |
+          python -m venv /tmp/core
+          /tmp/core/bin/pip install --upgrade pip
+          /tmp/core/bin/pip install ".[db,worker]"
+          pip-audit --path "$(/tmp/core/bin/python -c 'import site; print(site.getsitepackages()[0])')"
+      # Checkov pins its dependencies, so these cannot be fixed here. See SECURITY.md.
+      - name: Known vulnerabilities with Checkov, for information
+        continue-on-error: true
+        run: pip-audit --path "$(/tmp/app/bin/python -c 'import site; print(site.getsitepackages()[0])')"
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+      - run: docker build -t fufufafa .
+      - run: docker run --rm fufufafa rules validate
+      - name: The image does not run as root
+        run: test "$(docker run --rm --entrypoint id fufufafa -u)" = 10001
+      - name: The image scans a project
+        run: docker run --rm --network none -v "$PWD:/work:ro" fufufafa container scan /work --fail-on critical

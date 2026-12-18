@@ -39,10 +39,13 @@ dependencies = [
     "gitpython>=3.1.41",
     "pyyaml>=6.0.0",
     "httpx>=0.26.0",
+    "python-dotenv>=1.0.0",
 ]
 
 [project.optional-dependencies]
-iac = ["checkov>=3.0.0"]
+# Older versions were not tested. Version 4 may change how configuration files are found,
+# which is a security boundary: see TestCheckovIsolation.
+iac = ["checkov>=3.2.459,<4"]
 db = ["sqlalchemy[asyncio]>=2.0.0", "asyncpg>=0.29.0"]
 worker = ["celery>=5.3.0", "redis>=5.0.0"]
 all = ["fufufafa[iac,db,worker]"]

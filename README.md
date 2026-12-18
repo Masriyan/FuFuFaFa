@@ -45,10 +45,11 @@
 |---|---|
 | 🔐 **Secrets** | Files, git history of all branches, and git URLs. Built-in patterns, 83 YAML rules (cloud, AI, DevOps, payments including Midtrans and Xendit), and entropy analysis. Secrets are masked in all results |
 | ☁️ **AWS** | Read-only checks for S3, IAM, EC2, RDS, Lambda, VPC, CloudTrail, KMS and GuardDuty in all enabled regions |
-| 👤 **IAM** | Privilege escalation paths across users, groups and roles, risky trust policies, unused roles. Graph export to Mermaid, Graphviz, JSON and Cypher |
+| 👤 **IAM** | Privilege escalation paths across users, groups and roles, risky trust policies, unused roles. Optional check with the IAM policy simulator. Graph export to Mermaid, Graphviz, JSON and Cypher |
+| 🧭 **Attack paths** | Chains from the internet over EC2, Lambda, roles and policies to administrator access, S3 or RDS, with evidence and confidence for every step |
 | 📜 **IaC** | Terraform, CloudFormation, Serverless and Kubernetes, using Checkov |
 | 📦 **Containers** | Dockerfiles and Kubernetes manifests; images with Trivy |
-| 📄 **Reports** | JSON, Markdown, HTML and SARIF, with CIS AWS Foundations v5.0.0 and selected PCI DSS v4.0.1 requirements |
+| 📄 **Reports** | JSON, Markdown, HTML and SARIF. Findings are mapped to CIS AWS Foundations v5.0.0 and to selected controls of PCI DSS, NIST, ISO 27001, SOC 2 and the AWS Well-Architected Framework |
 
 **Unknown is not clean.** If a check cannot run, for example because a permission is missing, the scan is marked as incomplete and exits with code 2.
 
@@ -95,7 +96,7 @@ fufufafa --help
 ```bash
 fufufafa secret scan ./repo                                # files and git history
 fufufafa secret scan ./repo --no-history --exclude "docs/*"
-fufufafa secret scan https://github.com/org/repo           # private: set FUFUFAFA_GIT_TOKEN
+fufufafa secret scan https://github.com/org/repo           # private: set FUFUFAFA_GIT_TOKEN (GitHub only by default)
 fufufafa secret scan ./repo --rules ./my-rules.yaml        # add your own rules
 ```
 
@@ -109,16 +110,26 @@ fufufafa cloud scan --services s3,ec2,iam
 fufufafa cloud scan --compliance cis-aws --report html
 ```
 
-The AWS managed policy `SecurityAudit` covers most checks. Only controls that FuFuFaFa can check are assessed, so this does not replace a full audit.
+The AWS managed policy `SecurityAudit` covers most checks. Only controls that FuFuFaFa can check are assessed, so this does not replace a full audit. [docs/COMPLIANCE.md](docs/COMPLIANCE.md) lists the frameworks and explains when a control passes.
+
+### 🧭 Attack paths
+
+```bash
+fufufafa cloud attack-paths my-profile
+fufufafa cloud attack-paths --validate --graph paths.mmd
+```
+
+The paths are derived from the configuration and name the evidence that is missing. They are not tested attacks. Nothing in the account is changed or attacked.
 
 ### 👤 IAM
 
 ```bash
 fufufafa iam analyze my-profile
+fufufafa iam analyze --validate           # confirm each step with the IAM policy simulator
 fufufafa iam analyze --graph iam.mmd      # or .dot, .json, .cypher (Neo4j)
 ```
 
-Paths are calculated from identity policies, permissions boundaries and role trust policies. Conditions are not evaluated: such paths are reported as high instead of critical. Service control policies are not read.
+Paths are calculated from identity policies, permissions boundaries, role trust policies and, where they can be read, service control policies. A path that depends on an unknown condition, such as the source address, is reported as high instead of critical.
 
 ### 📜 Infrastructure as Code
 
@@ -126,6 +137,8 @@ Paths are calculated from identity policies, permissions boundaries and role tru
 fufufafa iac scan ./terraform
 fufufafa iac scan ./k8s --framework kubernetes --skip CKV_K8S_43
 ```
+
+A `.checkov.yaml` in the scanned project is ignored, because it can run code and switch checks off. Pass a file you trust with `--checkov-config`.
 
 ### 📦 Containers
 
@@ -142,7 +155,7 @@ fufufafa container scan nginx:1.27        # image, needs Trivy
 | `-o FILE` | Write the result as JSON. `fufufafa report FILE -f html` converts it later |
 | `--report FORMATS` | Write `json`, `markdown`, `html` or `sarif` files to `--report-dir` (default `./reports`) |
 | `--fail-on SEVERITY` | `critical`, `high` (default), `medium`, `low`, `info` or `never` |
-| `--write-baseline FILE` | Accept all current findings |
+| `--write-baseline FILE` | Accept all current findings, for a limited time with `--baseline-days N` |
 | `--baseline FILE` | Report only findings that are not accepted |
 | `--save` | Save to the database. `fufufafa history` lists saved scans |
 | `--notify` | Send a summary to Slack, Teams, Discord, PagerDuty or any webhook |
@@ -152,6 +165,8 @@ fufufafa container scan nginx:1.27        # image, needs Trivy
 | 0 | No finding at or above `--fail-on` |
 | 1 | At least one finding at or above `--fail-on` |
 | 2 | Error, or the scan is incomplete |
+
+More: [commands](docs/CLI.md) · [settings and AWS permissions](docs/CONFIGURATION.md) · [troubleshooting](docs/TROUBLESHOOTING.md) · [benchmarks](docs/BENCHMARKS.md)
 
 Settings come from `FUFUFAFA_*` variables or a `.env` file; see [.env.example](.env.example).
 
@@ -172,13 +187,15 @@ steps:
       python-version: "3.13"
   - run: pip install git+https://github.com/Masriyan/FuFuFaFa.git
   - run: fufufafa secret scan . --report sarif --report-dir out
+    env:
+      FUFUFAFA_ENV_FILE: ""  # do not read settings from the scanned code
   - uses: github/codeql-action/upload-sarif@v3
     if: always()
     with:
       sarif_file: out
 ```
 
-For an existing project, run `fufufafa secret scan . --write-baseline baseline.json` once, commit the file, and use `--baseline baseline.json` in CI. The baseline holds hashes, not secrets.
+For an existing project, run `fufufafa secret scan . --write-baseline baseline.json` once, commit the file, and use `--baseline baseline.json` in CI. The baseline holds hashes and a 12-bit check value for each secret, not the secrets.
 
 ---
 
@@ -195,23 +212,7 @@ docker run --rm -v "$PWD:/work:ro" fufufafa secret scan /work
 
 ## 🏗️ Architecture
 
-```mermaid
-graph LR
-    CLI[CLI] --> S
-    W[Celery worker] --> S
-    subgraph S[Scanners]
-        S1[secrets]
-        S2[aws_cloud]
-        S3[iam_analyzer]
-        S4[iac]
-        S5[container]
-    end
-    S --> R[Result: findings and errors]
-    R --> O1[Reports]
-    R --> O2[Compliance]
-    R --> O3[Webhook]
-    R --> O4[(PostgreSQL)]
-```
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the result format, the IAM model and the attack path graph, and what they do not cover.
 
 ---
 

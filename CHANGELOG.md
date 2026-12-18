@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+[docs/ASSESSMENT.md](docs/ASSESSMENT.md) describes each defect of 0.3.0, [docs/BENCHMARKS.md](docs/BENCHMARKS.md) the measurements.
+
+### Upgrade notes
+- **A `.checkov.yaml` in the scanned project is no longer used.** Pass a trusted file with `--checkov-config`. `FUFUFAFA_IAC_CUSTOM_RULES_PATH` is refused in `.env`.
+- `.trivyignore` and `trivy.yaml` in the current directory are no longer used. Use a baseline.
+- `FUFUFAFA_GIT_TOKEN` is sent to `github.com` only. Set `FUFUFAFA_GIT_TOKEN_HOST` for another host.
+- The compliance status `NOT ASSESSED` is now `NOT_ASSESSED`, and `NOT_APPLICABLE` and `ERROR` are new. Controls that passed before may be `NOT_ASSESSED`, for example with `--regions`.
+- `FUFUFAFA_POSTGRES_PASSWORD` has no default value.
+- A crash exits with code 2. It was 1, which means "findings".
+- Existing baselines still work. Write them again to detect replaced secrets and to bind them to an AWS account. Some findings have changed rule or severity and are reported once more.
+- Checkov 3.2.459 or newer is needed for `iac scan`.
+
+### Known issues
+- Checkov requires a version of `asteval` with a known sandbox escape. Scan untrusted IaC in a container, see [SECURITY.md](SECURITY.md).
+
+### Security
+- Scanning a repository with a prepared `.checkov.yaml` ran code from that repository, and could hide findings
+- The git token was sent to any host in a git URL, was visible in the process list and was stored in the clone
+- `.env` in the current directory could run code through the Checkov settings
+- Settings of FuFuFaFa are no longer passed to Checkov and Trivy, and AWS and GitHub credentials in the environment no longer to Checkov
+
+### Added
+- `fufufafa cloud attack-paths`: chains from the internet to administrator access or data
+- `iam analyze --validate`: each step is checked with the IAM policy simulator
+- IAM analysis: service control policies, conditions, policy variables, trust policies with `Deny` and `NotPrincipal`, GovCloud and China, and new methods: join a group, change an assumable role, activate an old policy version, pass a role to Data Pipeline or Bedrock AgentCore
+- Findings have `finding_id`, `category`, `account_id`, `region`, `impact`, `evidence`, `references`, `status`, `first_seen` and `last_seen`. Reports show confidence and evidence
+- Baselines with expiry date and reason (`--baseline-days`). Accepted findings are listed under `suppressed`
+- Compliance: NIST SP 800-53, NIST CSF, ISO 27001, SOC 2 and AWS Well-Architected, as mappings only; reason, evidence and remediation for each control
+- Errors say why (`kind`) and in which `regions`
+- `FUFUFAFA_AWS_EXTERNAL_ID`, `FUFUFAFA_ENV_FILE`
+- Secrets in JDBC URLs, PHP constants, XML settings and `curl -u`; UTF-16 files without a byte order mark; `.vscode` and `.idea`
+- End-of-life operating systems in images (`IMAGE-OS-END-OF-LIFE`); scripts run with `bash <(curl ...)`
+- Benchmarks for accuracy and performance; dependency audit, SBOM and image build in CI; documentation in `docs/`
+
+### Fixed
+- A replaced key hid the old one in the git history, and was accepted by the baseline of the old one
+- A baseline of one AWS account hid findings of another
+- CIS controls passed although only some regions were scanned, the account had no such resource, the trail recorded no management events, or the result came from `iam analyze`
+- Shown as clean: Lambda variables that could not be decrypted, unreadable directories, images in which Trivy recognised nothing
+- One KMS key, trail or malformed manifest that could not be read stopped the check of all others
+- False escalation paths: trust policy `Deny`, `iam:PassedToService` and permissions boundaries were ignored
+- Not reported: GitHub OIDC subjects such as `repo:*/*:*`, and security groups for `0.0.0.0/1`
+- Protocols without ports, and UDP port 22, were reported as open SSH
+- S3 buckets with a TLS policy for one action or prefix counted as protected
+- Scans with an assumed role failed after one hour
+- The clone of a private repository could open a password dialog and wait forever
+- `sha256=...` hashes, as in Python `RECORD` files, and public SSH keys were reported as secrets
+
+### Changed
+- IAM analysis of 800 identities takes 0.2 s instead of 4 s
+
+---
+
 ## [0.3.0] - 2026-12-18
 
 ### Upgrade notes

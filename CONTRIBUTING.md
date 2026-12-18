@@ -120,8 +120,8 @@ We use the following tools to maintain code quality:
 
 | Tool | Purpose | Command |
 |------|---------|---------|
-| **Black** | Code formatting | `black src/ tests/` |
-| **isort** | Import sorting | `isort src/ tests/` |
+| **Black** | Code formatting | `black src/ tests/ benchmarks/` |
+| **isort** | Import sorting | `isort src/ tests/ benchmarks/` |
 | **flake8** | Linting | `flake8 src/` |
 | **mypy** | Type checking | `mypy src/` |
 
@@ -194,6 +194,19 @@ def test_key_in_code():
 - Every rule in `rules/*.yaml` needs a sample in `tests/samples.py`. A test fails if one is missing.
 - Test the corrected version too: a check must stay quiet once the problem is fixed.
 - A check that cannot run must call `add_error()`. Unknown is not clean.
+
+- A new AWS rule needs an entry in `src/scanners/aws_cloud/knowledge.py`, and usually one in `src/core/compliance_mapper.py`.
+- Commands and settings in the documentation are tested: `tests/integration/test_docs.py`.
+
+### Benchmarks
+
+```bash
+python -m benchmarks.accuracy             # labelled cases
+python -m benchmarks.accuracy --holdout   # cases that never led to a change
+python -m benchmarks.performance
+```
+
+Add a case when you change detection, and state the expected result before you run it. Do not delete a case because the scanner gets it wrong. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) explains the numbers.
 
 ### Test Categories
 

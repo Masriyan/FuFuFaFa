@@ -1,6 +1,8 @@
 """Unit tests for base scanner classes."""
 
-from src.scanners.base import Finding, ScanResult, Severity
+from datetime import datetime, timezone
+
+from src.scanners.base import BaseScanner, Finding, ScanResult, Severity
 
 
 class TestFinding:
@@ -54,6 +56,70 @@ class TestFinding:
         assert result["file_path"] == "src/config.py"
         assert result["line_number"] == 42
         assert result["commit_hash"] == "abc123def"
+
+    def test_schema(self):
+        """Every finding has the same fields, whatever scanner it comes from."""
+        data = Finding("R", Severity.LOW, "t", "d").to_dict()
+        assert {
+            "finding_id",
+            "rule_id",
+            "title",
+            "description",
+            "severity",
+            "confidence",
+            "category",
+            "resource_type",
+            "resource_id",
+            "resource_arn",
+            "account_id",
+            "region",
+            "evidence",
+            "impact",
+            "suggestion",
+            "references",
+            "first_seen",
+            "last_seen",
+            "status",
+            "fingerprint",
+        } <= set(data)
+        assert "identity" not in data
+
+
+class Scanner(BaseScanner):
+    """Smallest possible scanner."""
+
+    scanner_type = "test"
+
+    async def scan(self, target):
+        return {}
+
+
+class TestBaseScanner:
+    """Tests for the shared scanner behavior."""
+
+    def test_exact_duplicates_are_dropped(self):
+        """The same finding twice is one finding. Another identity is another finding."""
+        scanner = Scanner()
+        for identity in ("a", "a", "b"):
+            scanner.add_finding(Finding("R", Severity.LOW, "t", "d", identity=identity))
+        assert len(scanner.get_findings()) == 2
+
+    def test_errors_are_grouped(self):
+        """One entry per cause, with every region."""
+        scanner = Scanner()
+        for region in ("eu-west-1", "us-east-1"):
+            scanner.add_error("rds", "AccessDenied", "access_denied", region)
+        result = scanner.create_result("t", datetime.now(timezone.utc))
+        assert result.to_dict()["status"] == "partial"
+        assert result.errors == [
+            {
+                "component": "rds",
+                "message": "AccessDenied",
+                "count": 2,
+                "kind": "access_denied",
+                "regions": ["eu-west-1", "us-east-1"],
+            }
+        ]
 
 
 class TestScanResult:

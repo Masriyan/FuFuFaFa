@@ -112,3 +112,35 @@ def test_configuration_errors_do_not_show_values(monkeypatch):
     assert outcome.exit_code == 2
     assert "postgres_port" in outcome.stderr
     assert PASSWORD not in outcome.output
+
+
+def test_crash_is_not_reported_as_findings(project, monkeypatch):
+    """Python exits with 1 after a crash, which means "findings" for a pipeline."""
+
+    async def crash(self, target):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("src.scanners.secrets.scanner.SecretScanner.scan", crash)
+    outcome = scan(project)
+    assert outcome.exit_code == 2
+    assert "Unexpected RuntimeError" in outcome.stderr
+    assert "Traceback" not in outcome.stderr
+    debug = run("--debug", "secret", "scan", project)
+    assert debug.exit_code == 2 and "Traceback" in debug.stderr
+
+
+def test_usage_errors_are_explained(project):
+    outcome = scan(project, "--bogus")
+    assert outcome.exit_code == 2
+    assert "No such option" in outcome.stderr
+
+
+def test_baseline_days(project, tmp_path):
+    baseline = tmp_path / "b.json"
+    scan(project, "--write-baseline", baseline, "--baseline-days", "30")
+    (entry,) = json.loads(baseline.read_text())["findings"].values()
+    assert entry["expires"]
+
+
+def test_attack_path_options():
+    assert run("cloud", "attack-paths", "--graph", "x.png").exit_code == 2

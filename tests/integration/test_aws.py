@@ -2,16 +2,20 @@
 
 import asyncio
 import json
+import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import boto3
 import pytest
 from botocore.exceptions import ClientError
 from moto import mock_aws
 
+from src.config import get_settings
 from src.core.compliance_mapper import assess
 from src.core.exceptions import ConfigurationError
-from src.scanners.aws_cloud.scanner import AWSCloudScanner
+from src.scanners.aws_cloud.knowledge import RULES
+from src.scanners.aws_cloud.scanner import AWSCloudScanner, _denies_http
 from src.scanners.iam_analyzer.analyzer import IAMAnalyzer
 from src.utils.aws_boto_helper import AWSClient
 from tests.samples import aws_key_id
@@ -92,6 +96,9 @@ def test_s3(aws):
         (("tcp", 8080, 8080, "0.0.0.0/0"), "EC2-SG-OPEN-TO-WORLD", "medium"),
         (("tcp", 443, 443, "0.0.0.0/0"), "EC2-SG-OPEN-WEB", "info"),
         (("tcp", 22, 22, "10.0.0.0/8"), None, None),
+        (("tcp", 22, 22, "128.0.0.0/1"), "EC2-SG-OPEN-SENSITIVE-PORT", "critical"),
+        (("udp", 22, 22, "0.0.0.0/0"), "EC2-SG-OPEN-TO-WORLD", "medium"),
+        (("udp", 11211, 11211, "0.0.0.0/0"), "EC2-SG-OPEN-DATA-PORT", "high"),
     ],
 )
 def test_security_groups(aws, rule, rule_id, severity):
@@ -147,7 +154,7 @@ def test_iam_kms_vpc_cloudtrail(aws):
     controls = {c["control_id"]: c["status"] for c in assess(result, "cis-aws")["controls"]}
     assert controls["1.4"] == "FAIL"
     assert controls["1.3"] == "PASS"
-    assert controls["2.1.4"] == "NOT ASSESSED"  # S3 was not scanned
+    assert controls["2.1.4"] == "NOT_ASSESSED"  # S3 was not scanned
 
 
 def test_iam_analyzer_end_to_end(aws):
@@ -203,10 +210,16 @@ def test_missing_permission_is_not_clean():
     result = stub_scan("rds", describe_db_instances=client_error("AccessDenied"))
     assert result["status"] == "partial"
     assert result["errors"] == [
-        {"component": "rds", "message": "check_rds: AccessDenied", "count": 1}
+        {
+            "component": "rds",
+            "message": "check_rds: AccessDenied",
+            "count": 1,
+            "kind": "access_denied",
+            "regions": [REGION],
+        }
     ]
     controls = assess(result, "cis-aws")["controls"]
-    assert {c["status"] for c in controls} == {"NOT ASSESSED"}
+    assert {c["status"] for c in controls} == {"NOT_ASSESSED", "ERROR"}
 
 
 def test_rds():
@@ -274,9 +287,56 @@ def test_cloudtrail_that_is_stopped():
     )
     assert set(hits(stopped)) == {"CLOUDTRAIL-NOT-LOGGING", "CLOUDTRAIL-NOT-MULTIREGION"}
     running = stub_scan(
-        "cloudtrail", describe_trails={"trailList": [trail]}, get_trail_status={"IsLogging": True}
+        "cloudtrail",
+        describe_trails={"trailList": [trail]},
+        get_trail_status={"IsLogging": True},
+        get_event_selectors={"EventSelectors": [{"IncludeManagementEvents": True}]},
     )
     assert hits(running) == {}
+    unknown = stub_scan(
+        "cloudtrail",
+        describe_trails={"trailList": [trail]},
+        get_trail_status={"IsLogging": True},
+        get_event_selectors=client_error("AccessDenied"),
+    )
+    assert unknown["findings"] == [] and unknown["status"] == "partial"
+
+
+@pytest.mark.parametrize(
+    "selectors, complete",
+    [
+        ({"EventSelectors": [{"IncludeManagementEvents": False}]}, False),
+        (
+            {"EventSelectors": [{"IncludeManagementEvents": True, "ReadWriteType": "WriteOnly"}]},
+            False,
+        ),
+        (
+            {
+                "AdvancedEventSelectors": [
+                    {"FieldSelectors": [{"Field": "eventCategory", "Equals": ["Management"]}]}
+                ]
+            },
+            True,
+        ),
+        (
+            {
+                "AdvancedEventSelectors": [
+                    {"FieldSelectors": [{"Field": "eventCategory", "Equals": ["Data"]}]}
+                ]
+            },
+            False,
+        ),
+    ],
+)
+def test_cloudtrail_without_management_events(selectors, complete):
+    trail = {"Name": "t", "IsMultiRegionTrail": True, "LogFileValidationEnabled": True}
+    result = stub_scan(
+        "cloudtrail",
+        describe_trails={"trailList": [{**trail, "KmsKeyId": "k"}]},
+        get_trail_status={"IsLogging": True},
+        get_event_selectors=selectors,
+    )
+    assert hits(result) == ({} if complete else {"CLOUDTRAIL-NOT-MULTIREGION": "medium"})
 
 
 @pytest.mark.parametrize("status, expected", [("ENABLED", 0), ("DISABLED", 1)])
@@ -309,3 +369,204 @@ def test_old_and_unused_access_key():
         "IAM-ACCESS-KEY-OLD",
         "IAM-UNUSED-CREDENTIAL",
     }
+
+
+def test_every_rule_has_a_source_and_an_impact():
+    """A rule without an entry in RULES would raise KeyError in a real scan."""
+    used = set()
+    for path in (Path(__file__).parents[2] / "src/scanners/aws_cloud").glob("scanner.py"):
+        used |= set(
+            re.findall(
+                r'"((?:S3|EC2|IAM|RDS|LAMBDA|VPC|CLOUDTRAIL|KMS|GUARDDUTY)-[A-Z0-9-]+)"',
+                path.read_text(),
+            )
+        )
+    used.add("EC2-SG-OPEN-SENSITIVE-PORT-IPV6")  # put together at run time
+    assert len(used) > 30
+    assert used == set(RULES)
+
+
+def test_findings_carry_evidence(aws):
+    finding = next(f for f in scan("guardduty")["findings"])
+    assert finding["region"] == REGION
+    assert finding["account_id"] == "123456789012"
+    assert finding["impact"]
+    assert finding["evidence"][0]["source"] == "guardduty:ListDetectors"
+    assert finding["evidence"][0]["collected_at"]
+
+
+def test_lambda_variables_that_cannot_be_read():
+    function = {"FunctionName": "f", "FunctionArn": "arn:f", "Runtime": "python3.13"}
+    function["Environment"] = {"Error": {"ErrorCode": "KMSAccessDeniedException"}}
+    result = stub_scan(
+        "lambda",
+        list_functions={"Functions": [function]},
+        get_policy=client_error("ResourceNotFoundException"),
+    )
+    assert result["status"] == "partial"
+    assert result["errors"][0]["kind"] == "access_denied"
+
+
+@pytest.mark.parametrize(
+    "code, kind",
+    [
+        ("AccessDeniedException", "access_denied"),
+        ("UnauthorizedOperation", "access_denied"),
+        ("ThrottlingException", "throttled"),
+        ("InternalFailure", "error"),
+    ],
+)
+def test_errors_say_why_and_where(code, kind):
+    error = stub_scan("rds", describe_db_instances=client_error(code))["errors"][0]
+    assert (error["kind"], error["regions"]) == (kind, [REGION])
+
+
+def test_one_denied_key_does_not_hide_the_others():
+    class Keys(StubAWS):
+        def describe_key(self, KeyId):
+            if KeyId == "denied":
+                raise client_error("AccessDenied")
+            return {
+                "KeyMetadata": {
+                    "KeyManager": "CUSTOMER",
+                    "KeyState": "Enabled",
+                    "KeySpec": "SYMMETRIC_DEFAULT",
+                    "Origin": "AWS_KMS",
+                }
+            }
+
+    stub = Keys(
+        list_keys={"Keys": [{"KeyId": "denied"}, {"KeyId": "other"}]},
+        get_key_rotation_status={"KeyRotationEnabled": False},
+    )
+    scanner = AWSCloudScanner(regions=[REGION], services=["kms"], show_progress=False, aws=stub)
+    result = asyncio.run(scanner.scan())
+    assert hits(result, "other") == {"KMS-NO-ROTATION": "low"}
+    assert result["status"] == "partial"
+
+
+BUCKET = "arn:aws:s3:::b"
+TLS = {
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": "s3:*",
+    "Resource": [BUCKET, f"{BUCKET}/*"],
+    "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+}
+
+
+@pytest.mark.parametrize(
+    "change, enough",
+    [
+        ({}, True),
+        ({"Principal": {"AWS": "*"}}, True),
+        ({"Condition": {"BoolIfExists": {"aws:SecureTransport": "false"}}}, True),
+        ({"Action": "s3:PutObject"}, False),
+        ({"Resource": f"{BUCKET}/public/*"}, False),
+        ({"Principal": {"AWS": "arn:aws:iam::111122223333:user/a"}}, False),
+        ({"Condition": {"Bool": {"aws:SecureTransport": "true"}}}, False),
+        (
+            {
+                "Condition": {
+                    "Bool": {"aws:SecureTransport": "false"},
+                    "StringEquals": {"aws:PrincipalAccount": "1"},
+                }
+            },
+            False,
+        ),
+    ],
+)
+def test_s3_tls_policy(change, enough):
+    assert _denies_http({**TLS, **change}, BUCKET) is enough
+
+
+def test_s3_unknown_account_setting():
+    """The account may protect the bucket. Nobody knows, so the finding is less certain."""
+    off = dict.fromkeys(
+        ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"), False
+    )
+
+    class S3(StubAWS):
+        def get_public_access_block(self, AccountId=None, Bucket=None):
+            if AccountId:
+                raise client_error("AccessDenied")
+            return {"PublicAccessBlockConfiguration": off}
+
+        def can_paginate(self, name):
+            return False
+
+    stub = S3(
+        list_buckets={"Buckets": [{"Name": "b"}]},
+        get_bucket_policy_status=client_error("NoSuchBucketPolicy"),
+        get_bucket_policy=client_error("NoSuchBucketPolicy"),
+        get_bucket_acl={"Grants": []},
+        get_bucket_encryption={},
+        get_bucket_versioning={"Status": "Enabled"},
+        get_bucket_logging={"LoggingEnabled": {}},
+    )
+    scanner = AWSCloudScanner(regions=[REGION], services=["s3"], show_progress=False, aws=stub)
+    result = asyncio.run(scanner.scan())
+    finding = next(f for f in result["findings"] if "PUBLIC-ACCESS-BLOCK" in f["rule_id"])
+    assert finding["confidence"] == 0.5
+    assert "unknown" in finding["description"]
+    assert result["status"] == "partial"
+
+
+def test_assumed_role_is_refreshed(aws, monkeypatch):
+    monkeypatch.setenv("FUFUFAFA_AWS_EXTERNAL_ID", "ticket-1")
+    get_settings.cache_clear()
+    client = AWSClient(assume_role_arn="arn:aws:iam::123456789012:role/audit")
+    calls = []
+    original = client._assume_role
+
+    def assume():
+        calls.append(client.external_id)
+        answer = original()
+        # Expires at once, so the next request needs new credentials
+        answer["expiry_time"] = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+        return answer
+
+    monkeypatch.setattr(client, "_assume_role", assume)
+    iam = client.get_client("iam")
+    assert calls == []
+    iam.list_users()
+    first = len(calls)
+    iam.list_users()
+    assert first >= 1 and len(calls) > first
+    assert set(calls) == {"ticket-1"}
+
+
+def test_service_control_policies_are_read(aws):
+    content = {
+        "Version": "2012-10-17",
+        "Statement": {"Effect": "Deny", "Action": "iam:*", "Resource": "*"},
+    }
+
+    class Organization(StubAWS):
+        def list_parents(self, ChildId):
+            return {"Parents": [{"Id": "r-root"}]}
+
+    stub = Organization(
+        describe_organization={"Organization": {"MasterAccountId": "999988887777"}},
+        list_policies_for_target={"Policies": [{"Id": "p-1"}]},
+        describe_policy={"Policy": {"Content": json.dumps(content)}},
+    )
+    stub.paginate = lambda client, operation, key, **kw: iter(stub.answers[operation][key])
+    levels, status = IAMAnalyzer(aws=stub)._fetch_scps("111122223333")
+    assert status == "evaluated" and len(levels) == 2
+    for code, expected in (
+        ("AWSOrganizationsNotInUseException", "not_in_an_organization"),
+        ("AccessDeniedException", "not_readable"),
+    ):
+        analyzer = IAMAnalyzer(aws=StubAWS(describe_organization=client_error(code)))
+        assert analyzer._fetch_scps("111122223333") == ([], expected)
+
+
+def test_protocol_without_ports_is_no_open_port():
+    """ESP (50) has no ports. moto cannot store such a rule."""
+    rule = {"IpProtocol": "50", "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}
+    scanner = AWSCloudScanner(regions=[REGION], services=["ec2"], aws=StubAWS())
+    scanner._report_open_rule("g", "g", rule, "0.0.0.0/0", REGION)
+    (finding,) = scanner.get_findings()
+    assert finding.rule_id == "EC2-SG-OPEN-TO-WORLD"
+    assert "IP protocol 50" in finding.description

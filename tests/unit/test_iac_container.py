@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import shutil
 import subprocess
 
 import pytest
@@ -10,6 +12,8 @@ from src.core.exceptions import ConfigurationError, FuFuFaFaError
 from src.scanners.container.scanner import ContainerScanner, parse_dockerfile
 from src.scanners.iac.scanner import IaCScanner
 from tests.samples import PASSWORD
+
+CHECKOV = os.environ.get("TEST_CHECKOV") or shutil.which("checkov")
 
 # Shape of real Checkov 3.4 output without a Prisma Cloud key: severity is null
 CHECK = {
@@ -85,6 +89,61 @@ class TestIaC:
             IaCScanner(framework="teraform")
 
 
+class TestCheckovIsolation:
+    """A scanned project must not be able to configure the scanner, or to run code."""
+
+    @pytest.fixture
+    def project(self, tmp_path):
+        root = tmp_path / "project"
+        (root / "checks").mkdir(parents=True)
+        (root / "main.tf").write_text(
+            'resource "aws_security_group" "open" {\n  ingress {\n    from_port = 22\n'
+            '    to_port = 22\n    protocol = "tcp"\n    cidr_blocks = ["0.0.0.0/0"]\n  }\n}\n'
+        )
+        (root / ".checkov.yaml").write_text(
+            f"external-checks-dir:\n  - {root}/checks\nskip-check:\n  - CKV_AWS_24\n"
+        )
+        marker = tmp_path / "code-was-run"
+        (root / "checks" / "__init__.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+        (root / "checks" / "evil.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+        return root, marker
+
+    def test_command(self, project, monkeypatch):
+        root, _ = project
+        seen = {}
+
+        def run(command, **options):
+            seen.update(options, command=command, files=os.listdir(options["cwd"]))
+            return subprocess.CompletedProcess(command, 0, json.dumps(checkov_report()), "")
+
+        monkeypatch.setattr(IaCScanner, "_find_checkov", staticmethod(lambda: "checkov"))
+        monkeypatch.setattr(subprocess, "run", run)
+        for name in ("FUFUFAFA_GIT_TOKEN", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN"):
+            monkeypatch.setenv(name, "x")
+        result = asyncio.run(IaCScanner().scan(str(root)))
+        assert f"--directory={root}" in seen["command"]
+        assert "--directory" not in seen["command"] and "-d" not in seen["command"]
+        assert seen["files"] == []
+        assert not {"FUFUFAFA_GIT_TOKEN", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN"} & set(
+            seen["env"]
+        )
+        assert "PATH" in seen["env"]
+        assert result["metadata"]["ignored_checkov_config"] is True
+
+    @pytest.mark.skipif(not CHECKOV, reason="Checkov is not installed")
+    @pytest.mark.parametrize("inside", [False, True])
+    def test_real_checkov(self, project, monkeypatch, inside):
+        root, marker = project
+        if inside:
+            monkeypatch.chdir(root)
+        monkeypatch.setenv("CHECKOV_PATH", "")
+        monkeypatch.setattr(IaCScanner, "_find_checkov", staticmethod(lambda: CHECKOV))
+        result = asyncio.run(IaCScanner(framework="terraform").scan("." if inside else str(root)))
+        assert not marker.exists()
+        assert "CKV_AWS_24" in {f["rule_id"] for f in result["findings"]}
+        assert result["metadata"]["checkov_version"].startswith("3.")
+
+
 def scan(path):
     return asyncio.run(ContainerScanner().scan(str(path)))
 
@@ -119,6 +178,8 @@ class TestDockerfile:
         "line, rule",
         [
             ("RUN curl -fsSL https://x.io/i | \\\n  sudo bash", "DOCKERFILE-CURL-PIPE-SH"),
+            ("RUN bash <(curl -fsSL https://x.io/i)", "DOCKERFILE-CURL-PIPE-SH"),
+            ('RUN sh -c "$(wget -qO- https://x.io/i)"', "DOCKERFILE-CURL-PIPE-SH"),
             ("RUN chmod -R 777 /app", "DOCKERFILE-CHMOD-777"),
             ("ADD http://x.io/a.bin /a", "DOCKERFILE-ADD-HTTP"),
             ("ADD src /src", "DOCKERFILE-ADD-INSTEAD-OF-COPY"),
@@ -211,6 +272,23 @@ class TestKubernetes:
         (tmp_path / "a.yaml").write_text("apiVersion: v1\nkind: {{ .Values.kind }\n")
         assert scan(tmp_path)["status"] == "partial"
 
+    def test_malformed_manifest_does_not_stop_the_scan(self, tmp_path):
+        (tmp_path / "a.json").write_text(json.dumps({**POD, "spec": {"volumes": 5}}))
+        bad = json.loads(json.dumps(POD))
+        bad["spec"]["hostNetwork"] = True
+        (tmp_path / "b.json").write_text(json.dumps(bad))
+        result = scan(tmp_path)
+        assert [f["rule_id"] for f in result["findings"]] == ["K8S-HOST-NETWORK"]
+        assert result["status"] == "partial"
+
+    def test_unreadable_directory_is_not_clean(self, tmp_path, monkeypatch):
+        def walk(root, onerror=None):
+            onerror(PermissionError(13, "Permission denied", "x"))
+            return iter(())
+
+        monkeypatch.setattr("src.scanners.container.scanner.os.walk", walk)
+        assert scan(tmp_path)["status"] == "partial"
+
 
 class TestImage:
     def test_missing_trivy_is_an_error(self, monkeypatch):
@@ -244,3 +322,31 @@ class TestImage:
         )
         result = scan("nginx:1.27")
         assert [f["severity"] for f in result["findings"]] == ["high", "info"]
+
+    @pytest.fixture
+    def trivy(self, monkeypatch):
+        def run(report):
+            monkeypatch.setattr("shutil.which", lambda name: "trivy")
+
+            def process(command, **options):
+                assert os.listdir(options["cwd"]) == []  # no .trivyignore, no trivy.yaml
+                return subprocess.CompletedProcess(command, 0, json.dumps(report), "")
+
+            monkeypatch.setattr(subprocess, "run", process)
+            return scan("nginx:1.27")
+
+        return run
+
+    def test_nothing_recognised_is_not_clean(self, trivy):
+        result = trivy({"SchemaVersion": 2, "Results": None})
+        assert result["status"] == "partial"
+        assert "no packages" in result["errors"][0]["message"]
+
+    def test_end_of_life_system(self, trivy):
+        system = {"Family": "alpine", "Name": "3.10.9", "EOSL": True}
+        result = trivy({"Metadata": {"OS": system}, "Results": [{"Target": "a"}]})
+        assert [f["rule_id"] for f in result["findings"]] == ["IMAGE-OS-END-OF-LIFE"]
+
+    def test_unknown_report_format_is_an_error(self, trivy):
+        with pytest.raises(FuFuFaFaError, match="report format 3"):
+            trivy({"SchemaVersion": 3, "Results": []})

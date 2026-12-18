@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 
 import pytest
+from botocore.exceptions import ClientError
 
 from src.scanners.iam_analyzer.analyzer import IAMAnalyzer
 from src.scanners.iam_analyzer.graph import action_matches, resource_matches
@@ -52,7 +53,7 @@ def trusts(principal, action="sts:AssumeRole", **extra):
 ADMIN_ROLE = role("admin", trusts({"Service": "lambda.amazonaws.com"}), allow("*"))
 
 
-def analyze(users=(), roles=(), groups=(), policies=(), **options):
+def analyze(users=(), roles=(), groups=(), policies=(), scps=None, **options):
     analyzer = IAMAnalyzer(**{"check_unused": False, **options})
     stats = analyzer.analyze_details(
         {
@@ -62,6 +63,7 @@ def analyze(users=(), roles=(), groups=(), policies=(), **options):
             "Policies": list(policies),
         },
         ACCOUNT,
+        scps,
     )
     return analyzer, stats
 
@@ -188,6 +190,203 @@ class TestTrust:
         audience = {"StringEquals": {f"{host}:aud": "sts.amazonaws.com"}}
         assert check(audience) == {("IAM-TRUST-GITHUB-OIDC", "critical")}
         assert check({**audience, "StringLike": {f"{host}:sub": "repo:org/app:*"}}) == set()
+
+    def test_everyone_except_somebody_is_everyone(self):
+        statement = {"Effect": "Allow", "NotPrincipal": {"AWS": arn("user", "x")}}
+        statement["Action"] = "sts:AssumeRole"
+        assert ("IAM-TRUST-WILDCARD", "critical") in rules(roles=[role("r", statement)])
+
+    @pytest.mark.parametrize(
+        "operator, subject, safe",
+        [
+            ("StringLike", "repo:org/*", True),
+            ("StringEquals", "repo:org/app:ref:refs/heads/main", True),
+            ("ForAnyValue:StringLike", ["repo:org/a:*", "repo:org/b:*"], True),
+            ("StringLike", "repo:*/*:*", False),
+            ("StringLike", "repo:my*", False),
+            ("StringLike", ["repo:org/a:*", "*"], False),
+            ("StringNotLike", "repo:evil/*", False),
+            ("StringLikeIfExists", "repo:org/*", False),
+        ],
+    )
+    def test_github_subjects(self, operator, subject, safe):
+        host = "token.actions.githubusercontent.com"
+        principal = {"Federated": f"arn:aws:iam::{ACCOUNT}:oidc-provider/{host}"}
+        condition = {operator: {f"{host}:sub": subject}}
+        statement = trusts(principal, "sts:AssumeRoleWithWebIdentity", Condition=condition)
+        found = rules(roles=[role("ci", statement)])
+        assert found == (set() if safe else {("IAM-TRUST-GITHUB-OIDC", "critical")})
+
+
+def group(name, *statements):
+    return {"GroupName": name, "Arn": arn("group", name), "GroupPolicyList": inline(*statements)}
+
+
+def policy(name, *versions):
+    """The first version is the active one."""
+    return {
+        "Arn": arn("policy", name),
+        "PolicyVersionList": [
+            {"IsDefaultVersion": i == 0, "Document": {"Statement": v}}
+            for i, v in enumerate(versions)
+        ],
+    }
+
+
+def attached(name):
+    return {"AttachedManagedPolicies": [{"PolicyArn": arn("policy", name), "PolicyName": name}]}
+
+
+ROOT = {"AWS": f"arn:aws:iam::{ACCOUNT}:root"}
+
+
+class TestEscalationMethods:
+    """Each method is tested with the permission that gives the path, and without it."""
+
+    def test_join_an_administrator_group(self):
+        groups = [group("admins", allow("*")), group("readers", allow("s3:Get*"))]
+        eve = user("eve", allow("iam:AddUserToGroup", arn("group", "admins")))
+        assert "join the group admins" in paths([eve], groups=groups)["eve"][1][0]
+        eve = user("eve", allow("iam:AddUserToGroup", arn("group", "readers")))
+        assert paths([eve], groups=groups) == {}
+
+    @pytest.mark.parametrize("action", ["iam:PutRolePolicy", "iam:AttachRolePolicy"])
+    def test_extend_a_role_that_it_can_assume(self, action):
+        worker = role("worker", trusts(ROOT), allow("s3:ListBucket"))
+        steps = [
+            allow("sts:AssumeRole", arn("role", "worker")),
+            allow(action, arn("role", "worker")),
+        ]
+        assert action in paths([user("eve", *steps)], [worker])["eve"][1][0]
+        assert paths([user("eve", steps[1])], [worker]) == {}
+        assert paths([user("eve", steps[0])], [worker]) == {}
+
+    def test_activate_an_old_policy_version(self):
+        eve = user("eve", allow("iam:SetDefaultPolicyVersion", arn("policy", "p")), **attached("p"))
+        assert "eve" in paths([eve], policies=[policy("p", allow("s3:Get*"), allow("*"))])
+        harmless = policy("p", allow("s3:Get*"), allow("s3:List*"))
+        assert paths([eve], policies=[harmless]) == {}
+
+    def test_policy_variables(self):
+        own = f"arn:aws:iam::{ACCOUNT}:user/${{aws:username}}"
+        assert "eve" in paths([user("eve", allow("iam:PutUserPolicy", own))])
+        users = [user("root-ish", allow("*")), user("eve", allow("iam:CreateAccessKey", own))]
+        assert paths(users) == {}  # only its own key
+
+    def test_other_partitions(self):
+        def move(entity):
+            return json.loads(
+                json.dumps(entity, default=str).replace("arn:aws:", "arn:aws-us-gov:")
+            )
+
+        admin = move(role("admin", trusts(ROOT), allow("*")))
+        eve = move(user("eve", allow("sts:AssumeRole", arn("role", "admin"))))
+        assert "eve" in paths([eve], [admin])
+
+
+class TestConditions:
+    def test_passed_to_service(self):
+        actions = ["lambda:CreateFunction", "lambda:InvokeFunction"]
+
+        def check(service):
+            condition = {"StringEquals": {"iam:PassedToService": service}}
+            eve = user("eve", allow(actions), allow("iam:PassRole", Condition=condition))
+            return paths([eve], [ADMIN_ROLE])
+
+        assert check("lambda.amazonaws.com")["eve"][0] == "critical"
+        assert check("ec2.amazonaws.com") == {}
+
+    def test_deny_that_depends_on_the_request(self):
+        no_mfa = {"BoolIfExists": {"aws:MultiFactorAuthPresent": "false"}}
+        found = paths([user("eve", allow("iam:*"), deny("*", Condition=no_mfa))])
+        assert found["eve"][0] == "high"
+
+    def test_trust_policy_deny(self):
+        statements = [trusts(ROOT), {**trusts({"AWS": arn("user", "eve")}), "Effect": "Deny"}]
+        admin = role("admin", statements, allow("*"))
+        users = [user(n, allow("sts:AssumeRole")) for n in ("eve", "bob")]
+        assert set(paths(users, [admin])) == {"bob"}
+
+    def test_condition_for_another_principal(self):
+        condition = {"ArnEquals": {"aws:PrincipalArn": arn("user", "bob")}}
+        admin = role("admin", trusts(ROOT, Condition=condition), allow("*"))
+        users = [user(n, allow("sts:AssumeRole")) for n in ("eve", "bob")]
+        assert paths(users, [admin]) == {"bob": ("critical", ["sts:AssumeRole"])}
+
+
+class TestBoundary:
+    LIMIT = {"PermissionsBoundary": {"PermissionsBoundaryArn": arn("policy", "limit")}}
+
+    def test_boundary_limits_what_a_new_policy_can_give(self):
+        limit = policy("limit", allow(["s3:*", "iam:PutUserPolicy"]))
+        eve = user("eve", allow("iam:PutUserPolicy"), **self.LIMIT)
+        assert paths([eve], policies=[limit]) == {}
+
+    def test_boundary_that_can_be_deleted(self):
+        actions = ["iam:PutUserPolicy", "iam:DeleteUserPermissionsBoundary"]
+        eve = user("eve", allow(actions), **self.LIMIT)
+        found = paths([eve], policies=[policy("limit", allow(["s3:*", *actions]))])
+        assert "iam:DeleteUserPermissionsBoundary" in found["eve"][1][0]
+
+
+class TestServiceControlPolicies:
+    EVE = user("eve", allow("iam:PutUserPolicy"))
+
+    def test_every_level_must_allow(self):
+        assert "eve" in paths([self.EVE], scps=[[allow("*")], [allow("*")]])
+        assert paths([self.EVE], scps=[[allow("*")], [allow("s3:*")]]) == {}
+        assert paths([self.EVE], scps=[[allow("*"), deny("iam:Put*")]]) == {}
+
+
+class Simulator:
+    """Answers like iam:SimulatePrincipalPolicy."""
+
+    def __init__(self, denied=(), missing=(), error=None):
+        self.denied, self.missing, self.error = denied, missing, error
+
+    def get_client(self, service, region=None):
+        return self
+
+    def simulate_principal_policy(self, ActionNames, **kwargs):
+        if self.error:
+            raise ClientError({"Error": {"Code": self.error}}, "SimulatePrincipalPolicy")
+        action = ActionNames[0]
+        decision = "implicitDeny" if action in self.denied else "allowed"
+        missing = ["aws:SourceIp"] if action in self.missing else []
+        return {"EvaluationResults": [{"EvalDecision": decision, "MissingContextValues": missing}]}
+
+
+class TestSimulator:
+    EVE = user("eve", allow(["iam:PutUserPolicy", "iam:AttachUserPolicy"]))
+
+    def findings(self, **answers):
+        analyzer, _ = analyze([self.EVE], validate=True, aws=Simulator(**answers))
+        found = [f for f in analyzer.get_findings() if f.rule_id == "IAM-ESCALATION-PATH"]
+        return found, analyzer
+
+    def test_allowed(self):
+        (finding,), _ = self.findings()
+        assert finding.metadata["validation"] == "confirmed_by_simulator"
+        assert finding.confidence == 0.95
+        assert finding.evidence[0]["simulator"] == "allowed"
+
+    def test_denied_step_is_replaced_by_another_one(self):
+        (finding,), _ = self.findings(denied=["iam:AttachUserPolicy"])
+        assert "iam:PutUserPolicy" in finding.description
+        assert self.findings(denied=["iam:AttachUserPolicy", "iam:PutUserPolicy"])[0] == []
+
+    def test_missing_context_and_errors_prove_nothing(self):
+        actions = ["iam:AttachUserPolicy", "iam:PutUserPolicy"]
+        (finding,), _ = self.findings(denied=actions, missing=actions)
+        assert finding.metadata["validation"] == "potential"
+        (finding,), analyzer = self.findings(error="AccessDenied")
+        assert finding.metadata["validation"] == "potential"
+        assert analyzer.create_result("", OLD).errors
+
+
+def test_missing_group_is_an_error():
+    analyzer, _ = analyze([user("eve", GroupList=["gone"])])
+    assert analyzer.create_result("", OLD).errors
 
 
 class TestPolicies:

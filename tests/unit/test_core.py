@@ -262,6 +262,51 @@ class TestBaseline:
         apply_baseline(partial, tmp_path / "b")  # B may exist, the scan did not finish
         assert partial["metadata"]["fixed_since_baseline"] == []
 
+    @pytest.mark.parametrize(
+        "before, now, covered",
+        [
+            ({"services": ["s3", "rds"]}, {"services": ["s3"]}, False),
+            ({"services": ["s3"]}, {"services": ["s3", "rds"]}, True),
+            ({"regions": ["a", "b"]}, {"regions": ["a"]}, False),
+            ({"regions": ["a", "b"], "all_regions": True}, {"regions": ["a", "b"]}, False),
+            ({"regions": ["a"]}, {"regions": ["b", "c"], "all_regions": True}, True),
+            ({"history": "scanned"}, {"history": "disabled"}, False),
+            ({"history": "disabled"}, {"history": "scanned"}, True),
+            ({"excludes": []}, {"excludes": ["src/*"]}, False),
+            ({"excludes": ["src/*"]}, {"excludes": []}, True),
+            ({"checks": ["policies", "unused"]}, {"checks": ["policies"]}, False),
+            ({"ignores_used": False}, {"ignores_used": True}, False),
+            ({"ignores_used": True}, {"ignores_used": False}, True),
+            ({"ignored": []}, {"ignored": ["a.py"]}, False),
+        ],
+    )
+    def test_smaller_scan_fixes_nothing(self, tmp_path, before, now, covered):
+        path = tmp_path / "b"
+        first, second, third = self.data("A", "B"), self.data("A"), self.data("A")
+        first["metadata"], second["metadata"] = before, {**now}
+        third["metadata"] = {**now}
+        write_baseline(first, path)
+        apply_baseline(second, path)
+        assert bool(second["metadata"]["fixed_since_baseline"]) is covered
+        # Writing must not drop what was not looked at
+        assert write_baseline(third, path) == (1 if covered else 2)
+        assert json.loads(path.read_text())["scopes"]["x"]
+
+    def test_failed_scan_keeps_accepted_findings(self, tmp_path):
+        path = tmp_path / "b"
+        write_baseline(self.data("A", "B", account="1"), path)
+        assert write_baseline({**self.data("A", account="1"), "errors": [ERROR]}, path) == 2
+        assert write_baseline(self.data("A", account="1"), path) == 1
+
+    def test_one_file_for_two_kinds_of_scan(self, tmp_path):
+        path = tmp_path / "b"
+        write_baseline(self.data("A"), path)
+        other = {**self.data("B"), "scan_type": "y"}
+        assert write_baseline(other, path) == 2
+        again = self.data("A")
+        assert apply_baseline(again, path) == 1
+        assert again["metadata"]["fixed_since_baseline"] == []
+
     def test_version_1_is_still_read(self, tmp_path):
         fingerprint = self.data("R")["findings"][0]["fingerprint"]
         path = tmp_path / "b"
@@ -393,6 +438,7 @@ def test_worker_passes_every_option(monkeypatch):
         return vars(self)
 
     for task, scanner, options in (
+        (tasks.run_secret_scan, "secrets.scanner.SecretScanner", {"use_ignores": False}),
         (tasks.run_iam_analysis, "iam_analyzer.analyzer.IAMAnalyzer", {"validate": True}),
         (
             tasks.run_attack_path_analysis,
@@ -402,4 +448,5 @@ def test_worker_passes_every_option(monkeypatch):
     ):
         monkeypatch.setattr(task, "update_state", lambda **kwargs: None)
         monkeypatch.setattr(f"src.scanners.{scanner}.scan", scan)
-        assert options.items() <= task.run(profile="p", **options).items()
+        target = {"target_path": "."} if task is tasks.run_secret_scan else {"profile": "p"}
+        assert options.items() <= task.run(**target, **options).items()

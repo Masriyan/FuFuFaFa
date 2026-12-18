@@ -1,13 +1,16 @@
 """IAM analyzer and privilege graph, on hand-written account details."""
 
 import json
+import urllib.parse
 from datetime import datetime, timezone
 
 import pytest
 from botocore.exceptions import ClientError
 
 from src.scanners.iam_analyzer.analyzer import IAMAnalyzer
+from src.scanners.iam_analyzer.conditions import evaluate
 from src.scanners.iam_analyzer.graph import action_matches, resource_matches
+from src.scanners.iam_analyzer.public import OUTSIDER, access, function_access
 
 ACCOUNT = "111122223333"
 OLD = datetime(2020, 1, 1, tzinfo=timezone.utc)
@@ -160,13 +163,134 @@ class TestEscalation:
         assert paths([user("eve", allow("iam:*"))], check_escalation=False) == {}
 
 
+class TestConditionOperators:
+    """A wrong direction of one operator turns a deny into an allow."""
+
+    @pytest.mark.parametrize(
+        "operator, value, expected",
+        [
+            ("StringEquals", "Eve", True),
+            ("StringEquals", "eve", False),
+            ("StringEquals", "E*", False),
+            ("StringNotEquals", "Eve", False),
+            ("StringNotEquals", "Bob", True),
+            ("StringEqualsIgnoreCase", "eVE", True),
+            ("StringNotEqualsIgnoreCase", "eVE", False),
+            ("StringLike", "E?e", True),
+            ("StringNotLike", "E*", False),
+            ("StringNotLike", "B*", True),
+            ("ArnEquals", "E*", True),
+            ("ArnLike", "B*", False),
+            ("ArnNotEquals", "E*", False),
+            ("ArnNotLike", "B*", True),
+            ("Bool", "eve", True),
+            ("StringEqualsIfExists", "Bob", False),
+            ("ForAnyValue:StringEquals", ["Bob", "Eve"], True),
+            ("ForAllValues:StringLike", "B*", False),
+            ("Null", "false", True),
+            ("Null", "true", False),
+            ("NumericEquals", "1", None),
+            ("StringEquals", "${aws:userid}", False),
+            ("StringLike", "${aws:userid}", None),
+            ("StringLike", "${aws:username}", True),
+        ],
+    )
+    def test_known_value(self, operator, value, expected):
+        context = {"aws:username": "Eve"}
+        if operator == "StringEquals" and value == "${aws:userid}":
+            expected = None
+        assert evaluate({operator: {"aws:UserName": value}}, context) is expected
+
+    def test_unknown_key_and_broken_condition(self):
+        assert evaluate({"Null": {"aws:MultiFactorAuthAge": "true"}}, {}) is None
+        assert evaluate({"StringNotEquals": {"aws:SourceIp": "x"}}, {}) is None
+        assert evaluate("text", {}) is None
+        assert evaluate({"Bool": "text"}, {}) is None
+        assert evaluate(None, {}) is True
+
+    def test_not_action_and_not_resource(self):
+        attach = "iam:AttachUserPolicy"
+        for statement, possible in (
+            ({"NotAction": "iam:CreatePolicyVersion", "Resource": "*"}, True),
+            ({"NotAction": ["s3:*", "IAM:*"], "Resource": "*"}, False),
+            ({"Action": attach, "NotResource": arn("user", "other")}, True),
+            ({"Action": attach, "NotResource": arn("user", "ev*")}, False),
+        ):
+            assert bool(paths([user("eve", {"Effect": "Allow", **statement})])) is possible
+        only_me = deny(attach)
+        del only_me["Resource"]
+        only_me["NotResource"] = arn("user", "eve")
+        assert paths([user("eve", allow(attach), only_me)])
+        only_me["NotResource"] = arn("user", "other")
+        assert not paths([user("eve", allow(attach), only_me)])
+
+
 class TestTrust:
     def test_wildcard_principals(self):
         for principal in ("*", {"AWS": "*"}, {"AWS": ["*"]}):
             found = rules(roles=[role("r", trusts(principal))])
             assert ("IAM-TRUST-WILDCARD", "critical") in found
-        limited = trusts("*", Condition={"StringEquals": {"aws:PrincipalOrgID": "o-1"}})
+        limited = trusts("*", Condition={"StringEquals": {"sts:ExternalId": "x"}})
         assert ("IAM-TRUST-WILDCARD", "medium") in rules(roles=[role("r", limited)])
+
+    @pytest.mark.parametrize(
+        "effect, condition, severity",
+        [
+            ("Allow", {"StringEquals": {"aws:PrincipalOrgID": "o-1"}}, None),
+            ("Allow", {"ForAnyValue:StringLike": {"aws:PrincipalOrgPaths": "o-1/*"}}, None),
+            ("Allow", {"StringEquals": {"aws:PrincipalAccount": ACCOUNT}}, None),
+            ("Allow", {"Bool": {"aws:SecureTransport": "true"}}, "critical"),
+            # An attacker can give a role this name
+            ("Allow", {"ArnLike": {"aws:PrincipalArn": "arn:aws:iam::*:role/ci"}}, "medium"),
+            ("Deny", {"StringNotEquals": {"aws:PrincipalOrgID": "o-1"}}, None),
+            ("Deny", {"StringNotEqualsIfExists": {"aws:PrincipalOrgID": "o-1"}}, None),
+            ("Deny", {"Bool": {"aws:SecureTransport": "false"}}, "critical"),
+            ("Deny", {"NotIpAddress": {"aws:SourceIp": "192.0.2.0/24"}}, "medium"),
+        ],
+    )
+    def test_who_is_really_everyone(self, effect, condition, severity):
+        statement = {**trusts("*", Condition=condition), "Effect": effect}
+        trust = [statement] if effect == "Allow" else [trusts("*"), statement]
+        found = dict(rules(roles=[role("r", trust)]))
+        assert found.get("IAM-TRUST-WILDCARD") == severity
+
+    @pytest.mark.parametrize(
+        "condition, reported",
+        [
+            ({"Bool": {"aws:SecureTransport": "true"}}, True),
+            ({"StringEquals": {"aws:PrincipalAccount": "999988887777"}}, True),
+            ({"StringEquals": {"aws:PrincipalOrgID": "o-1"}}, False),
+            ({"Bool": {"aws:MultiFactorAuthPresent": "true"}}, False),
+            ({"ArnEquals": {"aws:PrincipalArn": "arn:aws:iam::999988887777:role/ci"}}, False),
+        ],
+    )
+    def test_condition_must_limit_the_foreign_account(self, condition, reported):
+        trust = trusts({"AWS": "arn:aws:iam::999988887777:root"}, Condition=condition)
+        assert bool(rules(roles=[role("r", trust)])) is reported
+
+    def test_deny_for_a_foreign_account(self):
+        foreign = "arn:aws:iam::999988887777:root"
+        outside = {"StringNotEquals": {"aws:PrincipalOrgID": "o-1"}}
+        deny = {**trusts("*", Condition=outside), "Effect": "Deny"}
+        assert rules(roles=[role("r", [trusts({"AWS": foreign}), deny])]) == set()
+        other = {**trusts({"AWS": "arn:aws:iam::222222222222:root"}), "Effect": "Deny"}
+        assert rules(roles=[role("r", [trusts({"AWS": foreign}), other])])
+
+    @pytest.mark.parametrize(
+        "host, reported",
+        [
+            ("token.actions.githubusercontent.com", True),
+            ("token.actions.githubusercontent.com/my-enterprise", True),
+            ("token.actions.githubusercontent.com.evil.test", False),
+            ("mytoken.actions.githubusercontent.com", False),
+            ("evil.test/token.actions.githubusercontent.com", False),
+        ],
+    )
+    def test_github_provider_is_compared_as_a_host(self, host, reported):
+        for partition in ("aws", "aws-us-gov"):
+            principal = {"Federated": f"arn:{partition}:iam::{ACCOUNT}:oidc-provider/{host}"}
+            found = rules(roles=[role("r", trusts(principal, "sts:AssumeRoleWithWebIdentity"))])
+            assert bool(found) is reported
 
     def test_only_foreign_accounts_are_cross_account(self):
         own = role("r", trusts({"AWS": [ACCOUNT, f"arn:aws:iam::{ACCOUNT}:root"]}))
@@ -384,6 +508,14 @@ class TestSimulator:
         assert analyzer.create_result("", OLD).errors
 
 
+def test_policy_documents_as_text():
+    """boto3 decodes them. Other sources, such as saved files, may not."""
+    document = {"Statement": allow("iam:AttachUserPolicy")}
+    for text in (json.dumps(document), urllib.parse.quote(json.dumps(document))):
+        eve = {**user("eve"), "UserPolicyList": [{"PolicyName": "p", "PolicyDocument": text}]}
+        assert paths([eve])
+
+
 def test_missing_group_is_an_error():
     analyzer, _ = analyze([user("eve", GroupList=["gone"])])
     assert analyzer.create_result("", OLD).errors
@@ -428,3 +560,88 @@ def test_graph_export(fmt):
         assert name not in text
     else:
         assert 'e\\"ve' in text
+
+
+class TestAccess:
+    """The answer for somebody outside of the account."""
+
+    UNKNOWN = {"IpAddress": {"aws:SourceIp": "192.0.2.0/24"}}
+
+    def access(self, *statements, actions=("s3:GetObject",)):
+        return access([{"Principal": "*", **s} for s in statements], actions, OUTSIDER)
+
+    def test_allow_and_deny(self):
+        read, maybe = allow("s3:Get*"), allow("s3:GetObject", Condition=self.UNKNOWN)
+        assert self.access(read) == "yes"
+        assert self.access(allow("s3:PutObject")) is None
+        assert self.access(maybe) == "conditional"
+        # The order of the statements has no meaning
+        assert self.access(read, maybe) == self.access(maybe, read) == "yes"
+        for other in (deny("s3:*"), deny("s3:GetObject")):
+            assert self.access(read, other) is None and self.access(other, read) is None
+        assert self.access(read, deny("s3:PutObject")) == "yes"
+        unsure = deny("s3:*", Condition=self.UNKNOWN)
+        assert self.access(read, unsure) == self.access(unsure, read) == "conditional"
+        assert self.access({**read, "Principal": {"AWS": ACCOUNT}}) is None
+
+    def test_best_of_several_actions(self):
+        both = ("s3:GetObject", "s3:ListBucket")
+        maybe = allow("s3:GetObject", Condition=self.UNKNOWN)
+        assert self.access(maybe, allow("s3:ListBucket"), actions=both) == "yes"
+        assert self.access(allow("s3:*"), deny("s3:GetObject"), actions=both) == "yes"
+
+    def test_function(self):
+        everyone = {"Principal": "*"}
+        call = {**allow("lambda:InvokeFunction"), **everyone}
+        kind = {"StringEquals": {"lambda:FunctionUrlAuthType": "NONE"}}
+        url = {**allow("lambda:InvokeFunctionUrl", Condition=kind), **everyone}
+        assert function_access([call]) == ("yes", False)
+        assert function_access([url]) == ("yes", True)
+        assert function_access([call, url]) == ("yes", False)
+        assert function_access([{**call, "Condition": self.UNKNOWN}]) == ("conditional", False)
+        assert function_access([]) == (None, False)
+
+
+def test_policies_of_aws_cannot_be_changed():
+    """In GovCloud and China their ARN starts differently."""
+    for partition in ("aws", "aws-us-gov", "aws-cn"):
+        for owner, possible in (("aws", False), (ACCOUNT, True)):
+            policy_arn = f"arn:{partition}:iam::{owner}:policy/p"
+            change = allow("iam:CreatePolicyVersion", f"arn:{partition}:iam::*:policy/*")
+            eve = user(
+                "eve",
+                change,
+                AttachedManagedPolicies=[{"PolicyName": "p", "PolicyArn": policy_arn}],
+            )
+            version = {"IsDefaultVersion": True, "Document": {"Statement": []}}
+            policy = {"PolicyName": "p", "Arn": policy_arn, "PolicyVersionList": [version]}
+            assert bool(paths([eve], policies=[policy])) is possible, policy_arn
+
+
+def test_documents_that_are_missing_are_errors():
+    missing = arn("policy", "gone")
+    attached = [{"PolicyName": "gone", "PolicyArn": missing}]
+    limit = {"PermissionsBoundaryArn": missing}
+    for extra in ({"AttachedManagedPolicies": attached}, {"PermissionsBoundary": limit}):
+        analyzer, _ = analyze([user("eve", allow("s3:*"), **extra)])
+        result = analyzer.create_result("", OLD)
+        assert "could not be read" in result.errors[0]["message"]
+
+
+def test_trust_in_a_session_of_a_role():
+    hop = allow("sts:AssumeRole")
+    for who, possible in (("dev", True), ("other", False), ("de", False)):
+        session = f"arn:aws:sts::{ACCOUNT}:assumed-role/{who}/build"
+        admin = role("admin", trusts({"AWS": session}), allow("*"))
+        dev = role("dev", trusts({"Service": "ec2.amazonaws.com"}), hop)
+        assert ("dev" in paths(roles=[dev, admin])) is possible
+
+
+def test_trust_deny_that_may_apply_makes_a_step_conditional():
+    unknown = {"IpAddress": {"aws:SourceIp": "192.0.2.0/24"}}
+    trust = trusts({"AWS": ACCOUNT})
+    maybe = {**trusts("*", Condition=unknown), "Effect": "Deny"}
+    eve = user("eve", allow("sts:AssumeRole", arn("role", "admin")))
+    certain = paths([eve], [role("admin", trust, allow("*"))])["eve"]
+    unsure = paths([eve], [role("admin", [trust, maybe], allow("*"))])["eve"]
+    assert certain[1] == unsure[1] and certain[0] != unsure[0]

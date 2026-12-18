@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import random
+import time
 from datetime import datetime, timezone
 
 import pytest
@@ -55,6 +57,8 @@ class Account:
         self.buckets = {}  # name -> (tags, policy statements, public)
         self.databases, self.functions, self.function_policy = [], [], None
         self.simulator = {}
+        self.account_block, self.bucket_block, self.grants = {}, {}, []
+        self.prefix_lists = {}
         self.fail = set()
         self.__dict__.update(changes)
 
@@ -73,6 +77,8 @@ class Account:
     def paginate(self, client=None, operation="iam", key=None, **kwargs):
         if operation in self.fail:
             raise denied()
+        if operation == "get_managed_prefix_list_entries":
+            return [{"Cidr": c} for c in self.prefix_lists[kwargs["PrefixListId"]]]
         if operation == "iam":
             return [{"UserDetailList": self.users, "RoleDetailList": self.roles}]
         return {
@@ -84,7 +90,8 @@ class Account:
                             "IpProtocol": "tcp",
                             "FromPort": self.port,
                             "ToPort": self.port,
-                            "IpRanges": [{"CidrIp": self.cidr}],
+                            "IpRanges": [{"CidrIp": self.cidr}] if self.cidr else [],
+                            "PrefixListIds": [{"PrefixListId": p} for p in self.prefix_lists],
                         }
                     ],
                 }
@@ -135,6 +142,18 @@ class Account:
 
     def get_bucket_policy_status(self, Bucket):
         return {"PolicyStatus": {"IsPublic": self.buckets[Bucket][2]}}
+
+    def get_public_access_block(self, Bucket=None, AccountId=None):
+        if AccountId and "account_block" in self.fail:
+            raise denied()
+        block = self.bucket_block if Bucket else self.account_block
+        if not block:
+            raise denied("NoSuchPublicAccessBlockConfiguration")
+        return {"PublicAccessBlockConfiguration": block}
+
+    def get_bucket_acl(self, Bucket):
+        uri = "http://acs.amazonaws.com/groups/global/AllUsers"
+        return {"Grants": [{"Permission": p, "Grantee": {"URI": uri}} for p in self.grants]}
 
     def get_policy(self, FunctionName):
         if self.function_policy is None:
@@ -208,6 +227,35 @@ class TestInternetToAdmin:
         assert found(roles=roles)["ATTACK-PATH-ADMIN"]["severity"] == "critical"
         limited = {**trust, "Condition": {"StringEquals": {"aws:PrincipalOrgID": "o-1"}}}
         assert found(roles=[role("open", allow("*"), trust=limited)]) == {}
+        outside = {"StringNotEquals": {"aws:PrincipalOrgID": "o-1"}}
+        deny = {**trust, "Effect": "Deny", "Condition": outside}
+        assert found(roles=[role("open", allow("*"), trust=[trust, deny])]) == {}
+
+    def test_conditional_shortcut_does_not_hide_a_certain_chain(self):
+        hop = allow("sts:AssumeRole", arn("role", "admin"))
+        mfa = {"Bool": {"aws:MultiFactorAuthPresent": "true"}}
+        shortcut = allow("iam:PutRolePolicy", arn("role", "web"), Condition=mfa)
+        trust = {"Effect": "Allow", "Action": "sts:AssumeRole", "Principal": {"AWS": ACCOUNT}}
+        admin = role("admin", allow("*"), trust=trust)
+        certain = found(roles=[role("web", hop), admin])["ATTACK-PATH-ADMIN"]
+        both = found(roles=[role("web", hop, shortcut), admin])["ATTACK-PATH-ADMIN"]
+        assert both["severity"] == certain["severity"] == "high"
+        assert both["description"] == certain["description"]
+        only = found(roles=[role("web", shortcut), admin])["ATTACK-PATH-ADMIN"]
+        assert (only["severity"], only["confidence"]) == ("medium", 0.5)
+
+    def test_open_through_a_prefix_list(self):
+        assert "ATTACK-PATH-ADMIN" in found(
+            roles=ADMIN, cidr=None, prefix_lists={"pl-1": ["0.0.0.0/0"]}
+        )
+        assert found(roles=ADMIN, cidr=None, prefix_lists={"pl-1": ["10.0.0.0/8"]}) == {}
+        result, _ = analyze(
+            roles=ADMIN,
+            cidr=None,
+            prefix_lists={"pl-1": []},
+            fail={"get_managed_prefix_list_entries"},
+        )
+        assert (result["status"], result["errors"][0]["kind"]) == ("partial", "access_denied")
 
     @pytest.mark.parametrize(
         "condition, public",
@@ -215,6 +263,16 @@ class TestInternetToAdmin:
             (None, True),
             ({"StringEquals": {"lambda:FunctionUrlAuthType": "NONE"}}, True),
             ({"StringEquals": {"aws:SourceAccount": ACCOUNT}}, False),
+            ({"StringEquals": {"lambda:FunctionUrlAuthType": "AWS_IAM"}}, True),
+            (
+                {
+                    "StringEquals": {
+                        "lambda:FunctionUrlAuthType": "NONE",
+                        "aws:PrincipalOrgID": "o-1",
+                    }
+                },
+                False,
+            ),
         ],
     )
     def test_public_function(self, condition, public):
@@ -263,6 +321,35 @@ class TestInternetToData:
         finding = found(buckets={"data": (tags, [statement], True)})["ATTACK-PATH-SENSITIVE-DATA"]
         assert finding["severity"] == "critical"
         assert finding["metadata"]["validation"] == "all_steps_observed_or_validated"
+
+    def test_public_access_block_wins_over_policy_and_acl(self):
+        statement = {**allow("s3:GetObject", "arn:aws:s3:::data/*"), "Principal": "*"}
+        public = {"data": (SENSITIVE["data"][0], [statement], True)}
+        options = {"buckets": public, "grants": ["READ"]}
+        assert found(**options)
+        block = {"RestrictPublicBuckets": True, "IgnorePublicAcls": True}
+        assert found(**options, bucket_block=block) == {}
+        assert found(**options, account_block=block) == {}
+
+    def test_unknown_account_setting(self):
+        statement = {**allow("s3:GetObject", "arn:aws:s3:::data/*"), "Principal": "*"}
+        public = {"data": (SENSITIVE["data"][0], [statement], True)}
+        result, _ = analyze(buckets=public, fail={"account_block"})
+        assert result["status"] == "partial"
+        assert result["findings"][0]["confidence"] == 0.5
+
+    @pytest.mark.parametrize("grant, confidence", [("READ", 0.5), ("FULL_CONTROL", 1.0)])
+    def test_public_acl(self, grant, confidence):
+        finding = found(buckets=SENSITIVE, grants=[grant])["ATTACK-PATH-SENSITIVE-DATA"]
+        assert finding["confidence"] == confidence
+
+    def test_deny_for_everyone_except_somebody(self):
+        tags = SENSITIVE["data"][0]
+        deny = {**allow("s3:GetObject", "arn:aws:s3:::data/*"), "Effect": "Deny"}
+        other = {**deny, "NotPrincipal": {"AWS": arn("role", "other")}}
+        assert found(roles=READER, buckets={"data": (tags, [other], False)}) == {}
+        web = {**deny, "NotPrincipal": {"AWS": arn("role", "web")}}
+        assert found(roles=READER, buckets={"data": (tags, [web], False)})
 
     def test_public_database(self):
         database = {
@@ -316,6 +403,41 @@ def test_path_identity_is_stable():
         found(roles=ADMIN, tokens=t)["ATTACK-PATH-ADMIN"]["fingerprint"] for t in ("a", "required")
     }
     assert len(ids) == 1
+
+
+def test_paths_from_both_directions_agree():
+    """The search from the goal must find what the search from each node finds."""
+    for seed in range(40):
+        rng = random.Random(seed)
+        graph = ResourceGraph()
+        names = [f"n{i}" for i in range(12)]
+        for name in names:
+            graph.add(Node(name, "x", name))
+        for _ in range(26):
+            a, b = rng.sample(names, 2)
+            level = rng.choice([0.5, 0.8, 1.0])
+            graph.relate(Relation(a, b, "r", "s", "t", level, "observed"))
+        backwards = graph.paths_to("n0")
+        for name in names[1:]:
+            forwards = graph.reachable(name).get("n0")
+            assert (name in backwards) is (forwards is not None)
+            if forwards:
+                path = backwards[name]()
+                assert (path[0].source, path[-1].target) == (name, "n0")
+                assert all(x.target == y.source for x, y in zip(path, path[1:]))
+                worst = [min(r.confidence for r in p) for p in (path, forwards)]
+                assert worst[0] == worst[1] and len(path) == len(forwards)
+
+
+def test_large_account_is_fast():
+    trust = {"Effect": "Allow", "Action": "sts:AssumeRole", "Principal": {"AWS": ACCOUNT}}
+    hop = allow(["sts:AssumeRole", "s3:GetObject"])
+    roles = [role(f"r{i}", hop, trust=trust) for i in range(120)]
+    buckets = {f"b{i}": SENSITIVE["data"] for i in range(60)}
+    start = time.perf_counter()
+    result, _ = analyze(roles=roles, buckets=buckets)
+    assert result["metadata"]["relations"] > 20_000
+    assert time.perf_counter() - start < 20
 
 
 def test_graph():

@@ -8,6 +8,8 @@ os.environ["MOTO_EC2_LOAD_DEFAULT_AMIS"] = "false"
 
 import pytest  # noqa: E402
 
+os.environ["COLUMNS"] = "120"  # the width of the terminal changes tables
+
 from src.config import get_settings  # noqa: E402
 
 

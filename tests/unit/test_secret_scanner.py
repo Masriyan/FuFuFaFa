@@ -201,6 +201,37 @@ class TestDetector:
         assert len(json.loads(result)) == 3
         assert not any(t in result for t in tokens)
 
+    def test_rest_of_the_line_is_not_shown(self):
+        """A password that no rule knows may stand next to the finding."""
+        for line, shown in (
+            (f'connect("db", "root", "{PASSWORD}"); token = "{github_token()}"', 'token = "***'),
+            (f'mysql -p{PASSWORD} && curl -H "Authorization: token {github_token()}"', "***"),
+            (f'login("{PASSWORD}", "{github_token()}")', "***"),
+            (f"root:{PASSWORD}:{github_token()}", "***"),
+        ):
+            findings = [f for f in detect(line) if f.rule_id == "SECRET-GITHUB_TOKEN"]
+            (data,) = [f.to_dict() for f in findings]
+            assert PASSWORD not in json.dumps(data)
+            assert data["metadata"]["line_content"].startswith(shown) or shown == "***"
+
+    def test_fingerprint_is_the_one_of_0_3_0(self):
+        """Otherwise every accepted secret would be reported again."""
+        line = f'a("{aws_key_id()}", b, "{aws_key_id(2)}")  # note'
+        assert {f.metadata["discriminator"] for f in detect(line)} == {
+            'a("********", b, "********")  # note'
+        }
+
+    @pytest.mark.parametrize("separator", [" ", "\n"])
+    def test_time_grows_with_the_size_only(self, separator):
+        def seconds(count):
+            text = separator.join(["-----BEGIN RSA PRIVATE " + "KEY-----"] * count)
+            started = time.perf_counter()
+            assert len(detect(text)) == count
+            return time.perf_counter() - started
+
+        seconds(100)
+        assert seconds(24000) < 25 * max(seconds(3000), 0.02)  # quadratic would be 64
+
     def test_inline_ignore(self):
         detector = SecretDetector(get_all_patterns(), [], None)
         text = f'k = "{aws_key_id()}"  # fufufafa:ignore\nk = "{aws_key_id(2)}"'
@@ -252,6 +283,33 @@ class TestFiles:
             self.write(tmp_path, name)
         self.write(tmp_path, ".fufufafaignore", "# comment\ntests/\n*.txt\n")
         assert self.found(tmp_path, exclude_patterns=["docs/*"]) == ["a.py"]
+
+    def test_target_cannot_hide_findings_in_silence(self, tmp_path):
+        self.write(tmp_path, "a.py")
+        self.write(tmp_path, "b.py", f'k = "{aws_key_id()}"  # fufufafa:ignore\n')
+        self.write(tmp_path, ".fufufafaignore", "a.py\n")
+        hidden = scan(tmp_path)
+        assert hidden["findings"] == []
+        (note,) = hidden["metadata"]["limitations"]
+        assert "hides 1 files" in note and "1 findings" in note
+        everything = scan(tmp_path, use_ignores=False)
+        assert len(everything["findings"]) == 2
+        assert "was not used" in everything["metadata"]["limitations"][0]
+
+    def test_git_url_cannot_hide_findings(self, git_repo, monkeypatch):
+        path, commit = git_repo
+        commit({"a.py": f'k = "{aws_key_id()}"  # fufufafa:ignore\n', ".fufufafaignore": "*\n"})
+        assert scan(path)["findings"] == []
+        for module in ("scanners.secrets.scanner", "utils.git_helper"):
+            monkeypatch.setattr(f"src.{module}.is_git_url", lambda target: True)
+        assert len(scan(f"file://{path}")["findings"]) == 1
+        assert scan(f"file://{path}", use_ignores=True)["findings"] == []
+
+    def test_unreadable_ignore_file(self, tmp_path):
+        self.write(tmp_path, "a.py")
+        (tmp_path / ".fufufafaignore").write_bytes(b"\xff\xfe\x80\n")
+        result = scan(tmp_path)
+        assert (result["status"], len(result["findings"])) == ("partial", 1)
 
     def test_utf16_binary_and_links(self, tmp_path):
         root = tmp_path / "in"
@@ -352,6 +410,69 @@ class TestHistory:
         assert quiet["status"] == "completed"
         assert scan(path / "sub", scan_git_history=True)["status"] == "partial"
         assert scan(path, scan_git_history=True)["metadata"]["history"] == "scanned"
+
+
+class TestHostileRepository:
+    """The .git folder may come from an archive, with a configuration of somebody else."""
+
+    def test_configuration_runs_no_program(self, git_repo, tmp_path):
+        path, commit = git_repo
+        for number in range(3):
+            commit({"a.py": f"x = {number}\n", "b.py": f'k = "{aws_key_id()}"\n'})
+        marker = tmp_path / "started"
+        program = tmp_path / "program"
+        program.write_text(f'#!/bin/sh\necho "$0 $*" >> "{marker}"\n')
+        program.chmod(0o755)
+        for key in (
+            "core.fsmonitor",
+            "diff.external",
+            "core.pager",
+            "core.sshCommand",
+            "core.alternateRefsCommand",
+            "diff.x.textconv",
+            "diff.x.command",
+            "filter.x.smudge",
+            "filter.x.process",
+        ):
+            commit.git("config", key, str(program))
+        (path / ".gitattributes").write_text("* diff=x filter=x\n")
+        marker.unlink(missing_ok=True)
+        # Without protection git does start it, so this test can fail
+        subprocess.run(["git", "-C", str(path), "status"], capture_output=True, check=False)
+        assert marker.exists()
+        marker.unlink()
+        result = scan(path)
+        assert (result["status"], len(result["findings"])) == ("completed", 1)
+        assert not marker.exists()
+
+    @pytest.mark.parametrize("remote", ["path", "ssh"])
+    def test_missing_objects_are_not_fetched(self, git_repo, tmp_path, remote):
+        """In a partial clone, git fetches them with programs that the configuration names."""
+        path, commit = git_repo
+        commit({"a.py": f'k = "{aws_key_id()}"\n'})
+        commit({"a.py": "x = 1\n"})
+        blob = commit.git("rev-parse", "HEAD~1:a.py")
+        marker = tmp_path / "started"
+        program = tmp_path / "program"
+        program.write_text(f'#!/bin/sh\ntouch "{marker}"\n')
+        program.chmod(0o755)
+        address = str(tmp_path) if remote == "path" else "ssh://host.invalid/r"
+        for key, value in (
+            ("core.repositoryFormatVersion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.url", address),
+            ("remote.origin.uploadpack", str(program)),
+            ("core.sshCommand", str(program)),
+        ):
+            commit.git("config", key, value)
+        (path / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+        subprocess.run(["git", "-C", str(path), "cat-file", "-p", blob], capture_output=True)
+        assert marker.exists()  # the attack works on git itself
+        marker.unlink()
+        result = scan(path)
+        assert not marker.exists()
+        assert result["status"] == "partial"
 
 
 class TestGitToken:

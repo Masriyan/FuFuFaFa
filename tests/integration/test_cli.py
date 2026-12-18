@@ -1,13 +1,15 @@
 """Command line: exit codes, output streams and options."""
 
 import json
+import sqlite3
+from string import ascii_letters, digits
 
 import pytest
 from typer.testing import CliRunner
 
 from src import __version__
 from src.main import app
-from tests.samples import PASSWORD, aws_key_id
+from tests.samples import PASSWORD, aws_key_id, rnd
 
 
 @pytest.fixture
@@ -88,6 +90,17 @@ def test_save_and_history(project, tmp_path, monkeypatch):
     monkeypatch.setenv("FUFUFAFA_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/a.db")
     assert "Saved as scan 1" in scan(project, "--save").stderr
     assert "secret" in run("history").stderr
+    with sqlite3.connect(tmp_path / "a.db") as database:
+        ((details,),) = database.execute("SELECT details FROM fufufafa_findings")
+    saved = json.loads(details)
+    assert saved["category"] == "secret" and "evidence" in saved and saved["matched_value"]
+
+
+def test_ignores_option(project):
+    (project / ".fufufafaignore").write_text("*\n")
+    quiet = scan(project)
+    assert quiet.exit_code == 0 and "--no-ignores" in quiet.stderr.replace("\n", " ")
+    assert scan(project, "--no-ignores").exit_code == 1
 
 
 def test_rules_commands(tmp_path):
@@ -144,3 +157,23 @@ def test_baseline_days(project, tmp_path):
 
 def test_attack_path_options():
     assert run("cloud", "attack-paths", "--graph", "x.png").exit_code == 2
+
+
+def test_hidden_findings_are_not_fixed(project, tmp_path):
+    baseline = tmp_path / "b.json"
+    scan(project, "--write-baseline", baseline)
+    (project / ".fufufafaignore").write_text("a.py\n")
+    data = json.loads(scan(project, "--baseline", baseline, "--json").stdout)
+    assert data["metadata"]["fixed_since_baseline"] == []
+    scan(project, "--write-baseline", baseline)
+    assert len(json.loads(baseline.read_text())["findings"]) == 1
+
+
+def test_findings_that_were_not_looked_for_are_not_fixed(project, tmp_path):
+    baseline = tmp_path / "b.json"
+    (project / "a.py").write_text(f'blob = "{rnd(ascii_letters + digits, 48)}"\n')
+    assert "entropy 4.5" in json.loads(scan(project, "--json").stdout)["metadata"]["checks"]
+    scan(project, "--write-baseline", baseline)
+    assert json.loads(baseline.read_text())["findings"]
+    smaller = scan(project, "--baseline", baseline, "--no-entropy", "--json")
+    assert json.loads(smaller.stdout)["metadata"]["fixed_since_baseline"] == []

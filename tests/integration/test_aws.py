@@ -570,3 +570,130 @@ def test_protocol_without_ports_is_no_open_port():
     (finding,) = scanner.get_findings()
     assert finding.rule_id == "EC2-SG-OPEN-TO-WORLD"
     assert "IP protocol 50" in finding.description
+
+
+def test_throttled_service_control_policies_are_an_error():
+    """A missing permission is normal here. A failure is not."""
+    for code, count in (("AccessDeniedException", 0), ("ThrottlingException", 1)):
+        analyzer = IAMAnalyzer(aws=StubAWS(describe_organization=client_error(code)))
+        analyzer._fetch_scps("111122223333")
+        errors = analyzer.create_result("", datetime.now(timezone.utc)).errors
+        assert len(errors) == count
+
+
+@pytest.mark.parametrize(
+    "region, partition",
+    [("us-gov-west-1", "aws-us-gov"), ("cn-north-1", "aws-cn"), ("eu-west-1", "aws")],
+)
+def test_s3_in_other_partitions(region, partition):
+    arn = f"arn:{partition}:s3:::b"
+    deny = {
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:*",
+        "Resource": [arn, f"{arn}/*"],
+        "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+    }
+
+    class Storage(StubAWS):
+        def can_paginate(self, operation):
+            return False
+
+    stub = Storage(
+        list_buckets={"Buckets": [{"Name": "b"}]},
+        get_public_access_block=client_error("NoSuchPublicAccessBlockConfiguration"),
+        get_bucket_policy={"Policy": json.dumps({"Statement": deny})},
+        get_bucket_policy_status={"PolicyStatus": {"IsPublic": False}},
+        get_bucket_acl={"Grants": []},
+        get_bucket_encryption={},
+        get_bucket_versioning={},
+        get_bucket_logging={},
+    )
+    stub.region = region
+    scanner = AWSCloudScanner(services=["s3"], show_progress=False, aws=stub)
+    result = asyncio.run(scanner.scan())
+    assert result["errors"] == []
+    assert "S3-NO-TLS-POLICY" not in hits(result)
+    assert {f["resource_arn"] for f in result["findings"]} == {arn}
+
+
+def test_security_group_with_a_prefix_list():
+    rule = {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22}
+    rule["PrefixListIds"] = [{"PrefixListId": "pl-1"}]
+    group = {"GroupId": "sg-1", "GroupName": "g", "IpPermissions": [rule]}
+    answers = {
+        "describe_security_groups": {"SecurityGroups": [group]},
+        "get_managed_prefix_list_entries": {"Entries": [{"Cidr": "10.0.0.0/8"}]},
+    }
+
+    def check():
+        scanner = AWSCloudScanner(regions=[REGION], services=["ec2"], aws=StubAWS(**answers))
+        scanner._guard("ec2", REGION, scanner._check_security_groups, REGION)
+        result = scanner.create_result("", datetime.now(timezone.utc)).to_dict()
+        return set(hits(result)), [e["kind"] for e in result["errors"]]
+
+    assert check() == (set(), [])
+    answers["get_managed_prefix_list_entries"]["Entries"] += [{"Cidr": "0.0.0.0/0"}]
+    assert check() == ({"EC2-SG-OPEN-SENSITIVE-PORT"}, [])
+    answers["get_managed_prefix_list_entries"]["Entries"] = [{"Cidr": "::/0"}]
+    assert check() == ({"EC2-SG-OPEN-SENSITIVE-PORT-IPV6"}, [])
+    answers["get_managed_prefix_list_entries"] = client_error("UnauthorizedOperation")
+    assert check() == (set(), ["access_denied"])
+
+
+def test_lambda_variables_cannot_hide_themselves():
+    function = {
+        "FunctionName": "f",
+        "FunctionArn": "arn:f",
+        "Environment": {"Variables": {"A": "x\ny", "KEY": f"{aws_key_id()} fufufafa:ignore"}},
+    }
+    result = stub_scan(
+        "lambda",
+        list_functions={"Functions": [function]},
+        get_policy=client_error("ResourceNotFoundException"),
+    )
+    (finding,) = result["findings"]
+    assert finding["rule_id"] == "LAMBDA-ENV-SECRET"
+    assert finding["metadata"]["variable"] == "KEY"
+
+
+@pytest.mark.parametrize(
+    "condition, public",
+    [
+        ({"StringEquals": {"lambda:FunctionUrlAuthType": "NONE"}}, True),
+        ({"StringEquals": {"lambda:FunctionUrlAuthType": "AWS_IAM"}}, True),
+        (
+            {"StringEquals": {"lambda:FunctionUrlAuthType": "NONE", "aws:PrincipalOrgID": "o-1"}},
+            False,
+        ),
+        ({"StringEquals": {"aws:SourceAccount": "111122223333"}}, False),
+    ],
+)
+def test_public_function_url(condition, public):
+    statement = {
+        "Effect": "Allow",
+        "Principal": "*",
+        "Action": "lambda:InvokeFunctionUrl",
+        "Condition": condition,
+    }
+    result = stub_scan(
+        "lambda",
+        list_functions={"Functions": [{"FunctionName": "f", "FunctionArn": "arn:f"}]},
+        get_policy={"Policy": json.dumps({"Statement": [statement]})},
+    )
+    assert ("LAMBDA-PUBLIC" in hits(result)) is public
+
+
+def test_findings_before_a_failed_page_are_kept():
+    rule = {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": "::/0"}]}
+
+    class Throttled(StubAWS):
+        def paginate(self, client, operation, key, **kwargs):
+            yield {"GroupId": "sg-1", "GroupName": "g", "IpPermissions": [rule]}
+            raise client_error("RequestLimitExceeded")
+
+    scanner = AWSCloudScanner(regions=[REGION], services=["ec2"], aws=Throttled())
+    scanner._guard("ec2", REGION, scanner._check_security_groups, REGION)
+    result = scanner.create_result("", datetime.now(timezone.utc)).to_dict()
+    assert len(result["findings"]) == 1
+    assert (result["status"], result["errors"][0]["kind"]) == ("partial", "throttled")

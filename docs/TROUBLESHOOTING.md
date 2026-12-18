@@ -1,5 +1,7 @@
 # Troubleshooting
 
+Start with the [common errors](../HOW_TO_USE.md#common-errors-and-how-to-solve-them). This list has more special cases.
+
 | Message or symptom | Cause and solution |
 |---|---|
 | Exit code 2, "The scan is incomplete" | At least one check could not run. The list below the message says which, and the JSON result says why (`kind`) and where (`regions`) |

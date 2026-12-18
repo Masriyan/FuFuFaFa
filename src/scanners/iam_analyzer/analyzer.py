@@ -13,6 +13,7 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -466,7 +467,7 @@ class IAMAnalyzer(BaseScanner):
                     external_accounts=foreign,
                 )
             providers = [str(p) for p in as_list(mapping.get("Federated"))]
-            if any("token.actions.githubusercontent.com" in p for p in providers):
+            if any(self._is_github_oidc_provider(p) for p in providers):
                 if not _limits_github(condition):
                     self._add(
                         "IAM-TRUST-GITHUB-OIDC",
@@ -478,6 +479,33 @@ class IAMAnalyzer(BaseScanner):
                         arn,
                         "Add a condition on the sub claim, such as repo:ORG/REPO:*",
                     )
+
+    @staticmethod
+    def _provider_host(provider: str) -> Optional[str]:
+        value = str(provider).strip()
+        if not value:
+            return None
+
+        parsed = urlparse(value)
+        if parsed.hostname:
+            return parsed.hostname.rstrip(".").lower()
+
+        marker = "oidc-provider/"
+        if marker in value:
+            tail = value.split(marker, 1)[1].strip()
+            parsed_tail = urlparse(tail)
+            if parsed_tail.hostname:
+                return parsed_tail.hostname.rstrip(".").lower()
+            host = tail.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
+            if host:
+                return host.rstrip(".").lower()
+
+        return None
+
+    @classmethod
+    def _is_github_oidc_provider(cls, provider: str) -> bool:
+        host = cls._provider_host(provider)
+        return host == "token.actions.githubusercontent.com"
 
     def _check_unused_role(self, role: dict[str, Any]) -> None:
         last = role.get("RoleLastUsed", {}).get("LastUsedDate")

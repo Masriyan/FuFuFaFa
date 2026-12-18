@@ -5,7 +5,7 @@ Provides async task execution for long-running scans.
 """
 
 import asyncio
-from typing import Any
+from typing import Any, Optional
 
 from celery import Celery
 
@@ -28,147 +28,155 @@ celery_app.conf.update(
     timezone="UTC",
     enable_utc=True,
     task_track_started=True,
-    task_time_limit=3600,  # 1 hour
-    task_soft_time_limit=3300,  # 55 minutes
+    task_time_limit=settings.scan_timeout + 60,
+    task_soft_time_limit=settings.scan_timeout,
     worker_prefetch_multiplier=1,
-    worker_concurrency=4,
 )
-
-
-def run_async(coro):
-    """Helper to run async functions in Celery tasks."""
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
 
 
 @celery_app.task(bind=True, name="fufufafa.tasks.secret_scan")
 def run_secret_scan(
-    self,
+    self: Any,
     target_path: str,
-    scan_git_history: bool = True,
-    max_commits: int = 1000,
-    entropy_threshold: float = 4.5,
+    scan_git_history: Optional[bool] = None,
+    max_commits: Optional[int] = None,
+    entropy_threshold: Optional[float] = None,
 ) -> dict[str, Any]:
     """
     Run secret scan as async task.
-    
+
     Args:
         target_path: Path to scan for secrets
         scan_git_history: Whether to scan git history
         max_commits: Maximum commits to scan
         entropy_threshold: Entropy threshold for detection
-        
+
     Returns:
         Scan results dictionary
     """
     from src.scanners.secrets.scanner import SecretScanner
-    
+
     self.update_state(state="SCANNING", meta={"target": target_path})
-    
+
     scanner = SecretScanner(
         scan_git_history=scan_git_history,
         max_commits=max_commits,
         entropy_threshold=entropy_threshold,
+        show_progress=False,
     )
-    
-    result = run_async(scanner.scan(target_path))
+
+    result = asyncio.run(scanner.scan(target_path))
     return result
 
 
 @celery_app.task(bind=True, name="fufufafa.tasks.cloud_scan")
 def run_cloud_scan(
-    self,
-    profile: str = None,
-    regions: list[str] = None,
-    services: list[str] = None,
+    self: Any,
+    profile: Optional[str] = None,
+    regions: Optional[list[str]] = None,
+    services: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
     Run AWS cloud scan as async task.
-    
+
     Args:
         profile: AWS profile name
         regions: List of regions to scan
         services: List of services to scan
-        
+
     Returns:
         Scan results dictionary
     """
     from src.scanners.aws_cloud.scanner import AWSCloudScanner
-    
+
     self.update_state(state="SCANNING", meta={"profile": profile or "default"})
-    
+
     scanner = AWSCloudScanner(
         profile=profile,
         regions=regions,
         services=services,
+        show_progress=False,
     )
-    
-    result = run_async(scanner.scan())
+
+    result = asyncio.run(scanner.scan())
     return result
 
 
 @celery_app.task(bind=True, name="fufufafa.tasks.iac_scan")
 def run_iac_scan(
-    self,
+    self: Any,
     target_path: str,
-    framework: str = None,
-    skip_checks: list[str] = None,
+    framework: Optional[str] = None,
+    skip_checks: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
     Run IaC scan as async task.
-    
+
     Args:
         target_path: Path to IaC files
         framework: IaC framework
         skip_checks: Checks to skip
-        
+
     Returns:
         Scan results dictionary
     """
-    from src.scanners.iac.scanner import IaCSCanner
-    
+    from src.scanners.iac.scanner import IaCScanner
+
     self.update_state(state="SCANNING", meta={"target": target_path})
-    
-    scanner = IaCSCanner(
+
+    scanner = IaCScanner(
         framework=framework,
         skip_checks=skip_checks,
     )
-    
-    result = run_async(scanner.scan(target_path))
+
+    result = asyncio.run(scanner.scan(target_path))
     return result
 
 
 @celery_app.task(bind=True, name="fufufafa.tasks.iam_analyze")
 def run_iam_analysis(
-    self,
-    profile: str = None,
+    self: Any,
+    profile: Optional[str] = None,
     check_escalation: bool = True,
     check_unused: bool = True,
 ) -> dict[str, Any]:
     """
     Run IAM analysis as async task.
-    
+
     Args:
         profile: AWS profile name
         check_escalation: Check for escalation paths
         check_unused: Check for unused permissions
-        
+
     Returns:
         Analysis results dictionary
     """
     from src.scanners.iam_analyzer.analyzer import IAMAnalyzer
-    
+
     self.update_state(state="ANALYZING", meta={"profile": profile or "default"})
-    
+
     analyzer = IAMAnalyzer(
         profile=profile,
         check_escalation=check_escalation,
         check_unused=check_unused,
     )
-    
-    result = run_async(analyzer.analyze())
+
+    result = asyncio.run(analyzer.scan())
     return result
+
+
+@celery_app.task(bind=True, name="fufufafa.tasks.container_scan")
+def run_container_scan(self: Any, target: str) -> dict[str, Any]:
+    """
+    Run container scan as async task.
+
+    Args:
+        target: Dockerfile, manifest, directory or image name
+
+    Returns:
+        Scan results dictionary
+    """
+    from src.scanners.container.scanner import ContainerScanner
+
+    self.update_state(state="SCANNING", meta={"target": target})
+    return asyncio.run(ContainerScanner().scan(target))

@@ -1,0 +1,99 @@
+# AI and machine learning providers
+#
+# Field reference: rules/README.md. Check your edits with: fufufafa rules validate
+
+rules:
+  # ----------------------------------------------------------------------
+  # MODEL PROVIDERS
+  # ----------------------------------------------------------------------
+
+  - id: CUSTOM-OPENAI-API-KEY
+    name: OpenAI API Key
+    pattern: '(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,90}T3BlbkFJ[A-Za-z0-9_-]{20,90}(?![A-Za-z0-9_-])'
+    severity: critical
+    description: Detects OpenAI user, project, service account and admin keys
+    suggestion: Revoke the credential in the OpenAI dashboard and load the new one from a secrets manager
+    keywords: ["T3BlbkFJ"]
+    confidence: 0.98
+
+  - id: CUSTOM-ANTHROPIC-API-KEY
+    name: Anthropic API Key
+    pattern: '(?<![A-Za-z0-9_-])sk-ant-(?:api|admin|oat)\d{2}-[A-Za-z0-9_-]{80,120}(?![A-Za-z0-9_-])'
+    severity: critical
+    description: Detects Anthropic API, admin and OAuth keys
+    suggestion: Revoke the credential in the Claude Console and load the new one from a secrets manager
+    keywords: ["sk-ant-"]
+    confidence: 0.98
+
+  - id: CUSTOM-OPENROUTER-API-KEY
+    name: OpenRouter API Key
+    pattern: '(?<![A-Za-z0-9_-])sk-or-v1-[0-9a-f]{64}\b'
+    severity: high
+    description: Detects OpenRouter API keys
+    suggestion: Revoke the credential in OpenRouter and load the new one from a secrets manager
+    keywords: ["sk-or-v1-"]
+    confidence: 0.98
+
+  - id: CUSTOM-HUGGINGFACE-TOKEN
+    name: Hugging Face Token
+    pattern: '(?<![A-Za-z0-9_-])(?:hf|api_org)_[A-Za-z]{34}\b'
+    severity: high
+    description: Detects Hugging Face user and organisation tokens
+    suggestion: Revoke the credential in Hugging Face settings and load the new one from a secrets manager
+    keywords: ["hf_", "api_org_"]
+    confidence: 0.95
+
+  - id: CUSTOM-GROQ-API-KEY
+    name: Groq API Key
+    pattern: '(?<![A-Za-z0-9_-])gsk_[A-Za-z0-9]{52}\b'
+    severity: high
+    description: Detects Groq API keys
+    suggestion: Revoke the credential in the Groq console and load the new one from a secrets manager
+    keywords: ["gsk_"]
+    confidence: 0.97
+
+  - id: CUSTOM-XAI-API-KEY
+    name: xAI API Key
+    pattern: '(?<![A-Za-z0-9_-])xai-[A-Za-z0-9]{70,90}\b'
+    severity: high
+    description: Detects xAI API keys
+    suggestion: Revoke the credential in the xAI console and load the new one from a secrets manager
+    keywords: ["xai-"]
+    confidence: 0.96
+
+  - id: CUSTOM-REPLICATE-TOKEN
+    name: Replicate API Token
+    pattern: '(?<![A-Za-z0-9_-])r8_[A-Za-z0-9]{37}\b'
+    severity: high
+    description: Detects Replicate API tokens
+    suggestion: Revoke the credential in Replicate and load the new one from a secrets manager
+    keywords: ["r8_"]
+    confidence: 0.96
+
+  - id: CUSTOM-PERPLEXITY-API-KEY
+    name: Perplexity API Key
+    pattern: '(?<![A-Za-z0-9_-])pplx-[A-Za-z0-9]{48,56}\b'
+    severity: high
+    description: Detects Perplexity API keys
+    suggestion: Revoke the credential in Perplexity and load the new one from a secrets manager
+    keywords: ["pplx-"]
+    confidence: 0.96
+
+  - id: CUSTOM-LANGSMITH-KEY
+    name: LangSmith API Key
+    pattern: '(?<![A-Za-z0-9_-])lsv2_(?:pt|sk)_[0-9a-f]{32}_[0-9a-f]{10}\b'
+    severity: high
+    description: Detects LangSmith personal and service keys
+    suggestion: Revoke the credential in LangSmith and load the new one from a secrets manager
+    keywords: ["lsv2_"]
+    confidence: 0.97
+
+  - id: CUSTOM-AI-KEY-ASSIGNMENT
+    name: AI Provider Key Assignment
+    pattern: '(?i)\b(?:deepseek|mistral|cohere|together|fireworks|azure_openai|gemini|elevenlabs|pinecone)_?(?:api)?_?key["\x27]?\s{0,5}[=:]\s{0,5}["\x27]?(?P<secret>[A-Za-z0-9_-]{24,120})(?![A-Za-z0-9_-])'
+    severity: high
+    description: Detects keys assigned to well known AI provider variables
+    suggestion: Use environment variables or a secrets manager and rotate the exposed key
+    keywords: ["deepseek", "mistral", "cohere", "together", "fireworks", "azure_openai", "gemini", "elevenlabs", "pinecone"]
+    confidence: 0.85
+    placeholders: true

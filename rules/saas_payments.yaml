@@ -1,0 +1,169 @@
+# SaaS, messaging and payment providers
+#
+# Field reference: rules/README.md. Check your edits with: fufufafa rules validate
+
+rules:
+  # ----------------------------------------------------------------------
+  # MESSAGING
+  # ----------------------------------------------------------------------
+
+  - id: SAAS-SLACK-APP-TOKEN
+    name: Slack App or Configuration Token
+    pattern: '(?<![A-Za-z0-9_-])(?:xapp-\d-[A-Z0-9]{8,15}-\d{10,15}-[a-f0-9]{64}|xoxe(?:\.xox[bp])?-\d-[A-Za-z0-9]{100,300})'
+    severity: high
+    description: Detects Slack app-level and configuration tokens
+    suggestion: Revoke the credential in the Slack app settings and load the new one from a secrets manager
+    keywords: ["xapp-", "xoxe"]
+    confidence: 0.98
+
+  - id: SAAS-DISCORD-WEBHOOK
+    name: Discord Webhook URL
+    pattern: 'https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/(?P<secret>\d{17,20}/[A-Za-z0-9_-]{60,80})'
+    severity: medium
+    description: Detects Discord webhook URLs, which let anyone post to the channel
+    suggestion: Delete the webhook in Discord and create a new one
+    keywords: ["discord"]
+    confidence: 0.98
+
+  - id: SAAS-TEAMS-WEBHOOK
+    name: Microsoft Teams Webhook URL
+    pattern: 'https://[a-z0-9-]{1,60}\.webhook\.office\.com/webhookb2/(?P<secret>[a-f0-9-]{36}@[a-f0-9-]{36}/IncomingWebhook/[a-f0-9]{32}/[a-f0-9-]{36})'
+    severity: medium
+    description: Detects Microsoft Teams incoming webhook URLs
+    suggestion: Remove the connector and create a new webhook
+    keywords: ["webhook.office.com"]
+    confidence: 0.98
+
+  - id: SAAS-MAILGUN-KEY
+    name: Mailgun API Key
+    pattern: '(?i)mailgun[^\n]{0,60}?\b(?P<secret>key-[0-9a-f]{32})\b'
+    severity: high
+    description: Detects Mailgun private API keys
+    suggestion: Revoke the credential in Mailgun and load the new one from a secrets manager
+    keywords: ["mailgun"]
+    confidence: 0.95
+
+  - id: SAAS-MAILCHIMP-KEY
+    name: Mailchimp API Key
+    pattern: '\b[0-9a-f]{32}-us\d{1,2}\b'
+    severity: high
+    description: Detects Mailchimp API keys
+    suggestion: Revoke the credential in Mailchimp and load the new one from a secrets manager
+    keywords: ["-us"]
+    confidence: 0.93
+
+  - id: SAAS-BREVO-KEY
+    name: Brevo API Key
+    pattern: '\bxkeysib-[a-f0-9]{64}-[A-Za-z0-9]{16}\b'
+    severity: high
+    description: Detects Brevo (Sendinblue) API keys
+    suggestion: Revoke the credential in Brevo and load the new one from a secrets manager
+    keywords: ["xkeysib-"]
+    confidence: 0.99
+
+  # ----------------------------------------------------------------------
+  # PAYMENTS AND COMMERCE
+  # ----------------------------------------------------------------------
+
+  - id: SAAS-STRIPE-WEBHOOK-SECRET
+    name: Stripe Webhook Secret
+    pattern: '(?<![A-Za-z0-9_-])whsec_[A-Za-z0-9+/]{32,70}={0,2}'
+    severity: high
+    description: Detects Stripe and Svix webhook signing secrets
+    suggestion: Roll the signing secret for the endpoint
+    keywords: ["whsec_"]
+    confidence: 0.93
+
+  - id: SAAS-MIDTRANS-SERVER-KEY
+    name: Midtrans Server Key
+    pattern: '(?<![A-Za-z0-9_-])(?:SB-)?Mid-server-[A-Za-z0-9_-]{16,40}'
+    severity: critical
+    description: Detects Midtrans payment server keys, both sandbox and production
+    suggestion: Revoke the credential in the Midtrans dashboard and load the new one from a secrets manager
+    keywords: ["Mid-server-"]
+    confidence: 0.97
+
+  - id: SAAS-XENDIT-KEY
+    name: Xendit Secret Key
+    pattern: '(?<![A-Za-z0-9_-])xnd_(?:production|development)_[A-Za-z0-9]{30,120}\b'
+    severity: critical
+    description: Detects Xendit payment secret keys
+    suggestion: Revoke the credential in the Xendit dashboard and load the new one from a secrets manager
+    keywords: ["xnd_"]
+    confidence: 0.96
+
+  - id: SAAS-SQUARE-TOKEN
+    name: Square Token
+    pattern: '(?<![A-Za-z0-9_-])(?:sq0(?:atp|csp)-[A-Za-z0-9_-]{22,43}|EAAA[A-Za-z0-9_-]{60})(?![A-Za-z0-9_-])'
+    severity: high
+    description: Detects Square access tokens and OAuth secrets
+    suggestion: Revoke the credential in the Square developer dashboard and load the new one from a secrets manager
+    keywords: ["sq0atp-", "sq0csp-", "EAAA"]
+    confidence: 0.9
+
+  - id: SAAS-SHOPIFY-TOKEN
+    name: Shopify Token
+    pattern: '\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b'
+    severity: critical
+    description: Detects Shopify access tokens and shared secrets
+    suggestion: Revoke the credential in the Shopify admin and load the new one from a secrets manager
+    keywords: ["shpat_", "shpca_", "shppa_", "shpss_"]
+    confidence: 0.99
+
+  - id: SAAS-PAYPAL-BRAINTREE-TOKEN
+    name: Braintree Access Token
+    pattern: '\baccess_token\$production\$[a-z0-9]{16}\$[a-f0-9]{32}\b'
+    severity: critical
+    description: Detects PayPal Braintree production access tokens
+    suggestion: Revoke the credential in Braintree and load the new one from a secrets manager
+    keywords: ["access_token$production$"]
+    confidence: 0.99
+
+  # ----------------------------------------------------------------------
+  # PRODUCTIVITY
+  # ----------------------------------------------------------------------
+
+  - id: SAAS-NOTION-TOKEN
+    name: Notion Integration Token
+    pattern: '(?<![A-Za-z0-9_-])ntn_[A-Za-z0-9]{40,50}\b'
+    severity: high
+    description: Detects Notion integration tokens
+    suggestion: Revoke the credential in Notion integrations and load the new one from a secrets manager
+    keywords: ["ntn_"]
+    confidence: 0.96
+
+  - id: SAAS-LINEAR-KEY
+    name: Linear API Key
+    pattern: '(?<![A-Za-z0-9_-])lin_(?:api|oauth)_[A-Za-z0-9]{40,64}\b'
+    severity: high
+    description: Detects Linear API and OAuth keys
+    suggestion: Revoke the credential in Linear and load the new one from a secrets manager
+    keywords: ["lin_api_", "lin_oauth_"]
+    confidence: 0.98
+
+  - id: SAAS-AIRTABLE-TOKEN
+    name: Airtable Personal Access Token
+    pattern: '\bpat[A-Za-z0-9]{14}\.[a-f0-9]{64}\b'
+    severity: high
+    description: Detects Airtable personal access tokens
+    suggestion: Revoke the credential in Airtable and load the new one from a secrets manager
+    keywords: ["pat"]
+    confidence: 0.98
+
+  - id: SAAS-POSTMAN-KEY
+    name: Postman API Key
+    pattern: '\bPMAK-[a-f0-9]{24}-[a-f0-9]{34}\b'
+    severity: high
+    description: Detects Postman API keys
+    suggestion: Revoke the credential in Postman and load the new one from a secrets manager
+    keywords: ["PMAK-"]
+    confidence: 0.99
+
+  - id: SAAS-FIGMA-TOKEN
+    name: Figma Access Token
+    pattern: '(?<![A-Za-z0-9_-])fig[dou]_[A-Za-z0-9_-]{40,60}(?![A-Za-z0-9_-])'
+    severity: medium
+    description: Detects Figma access tokens
+    suggestion: Revoke the credential in Figma settings and load the new one from a secrets manager
+    keywords: ["figd_", "figo_", "figu_"]
+    confidence: 0.95

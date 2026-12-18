@@ -1,0 +1,144 @@
+# Cloud and hosting platforms
+#
+# Field reference: rules/README.md. Check your edits with: fufufafa rules validate
+
+rules:
+  # ----------------------------------------------------------------------
+  # CLOUD PLATFORMS
+  # ----------------------------------------------------------------------
+
+  - id: CLOUD-AZURE-CLIENT-SECRET
+    name: Azure Entra Client Secret
+    pattern: '(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.]{3}\dQ~[A-Za-z0-9_~.-]{31,34}(?![A-Za-z0-9_~.-])'
+    severity: critical
+    description: Detects Microsoft Entra application client secrets
+    suggestion: Delete the secret in the app registration and use a managed identity or federated credential
+    keywords: ["Q~"]
+    confidence: 0.95
+
+  - id: CLOUD-GCP-OAUTH-SECRET
+    name: Google OAuth Client Secret
+    pattern: '(?<![A-Za-z0-9_-])GOCSPX-[A-Za-z0-9_-]{28}(?![A-Za-z0-9_-])'
+    severity: high
+    description: Detects Google OAuth client secrets
+    suggestion: Revoke the credential in the Google Cloud console and load the new one from a secrets manager
+    keywords: ["GOCSPX-"]
+    confidence: 0.98
+
+  - id: CLOUD-GCP-ACCESS-TOKEN
+    name: Google OAuth Access Token
+    pattern: '(?<![A-Za-z0-9_-])ya29\.[A-Za-z0-9_-]{30,2000}'
+    severity: high
+    description: Detects Google OAuth access tokens
+    suggestion: Revoke the token. Access tokens must never be stored
+    keywords: ["ya29."]
+    confidence: 0.93
+
+  - id: CLOUD-AWS-BEDROCK-KEY
+    name: Amazon Bedrock API Key
+    pattern: '(?<![A-Za-z0-9_-])ABSK[A-Za-z0-9+/]{100,300}={0,2}'
+    severity: critical
+    description: Detects long-lived Amazon Bedrock API keys
+    suggestion: Delete the key in IAM and use temporary credentials
+    keywords: ["ABSK"]
+    confidence: 0.95
+
+  - id: CLOUD-AWS-MWS-TOKEN
+    name: Amazon MWS Auth Token
+    pattern: '\bamzn\.mws\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'
+    severity: high
+    description: Detects Amazon Marketplace Web Service tokens
+    suggestion: Revoke the credential in Seller Central and load the new one from a secrets manager
+    keywords: ["amzn.mws."]
+    confidence: 0.98
+
+  - id: CLOUD-ALIBABA-ACCESS-KEY
+    name: Alibaba Cloud Access Key ID
+    pattern: '\bLTAI[A-Za-z0-9]{12,24}\b'
+    severity: high
+    description: Detects Alibaba Cloud access key IDs
+    suggestion: Revoke the credential in Alibaba Cloud RAM and load the new one from a secrets manager
+    keywords: ["LTAI"]
+    confidence: 0.9
+
+  - id: CLOUD-TENCENT-SECRET-ID
+    name: Tencent Cloud Secret ID
+    pattern: '\bAKID[A-Za-z0-9]{32}\b'
+    severity: high
+    description: Detects Tencent Cloud secret IDs
+    suggestion: Revoke the credential in Tencent Cloud CAM and load the new one from a secrets manager
+    keywords: ["AKID"]
+    confidence: 0.9
+
+  - id: CLOUD-DIGITALOCEAN-TOKEN
+    name: DigitalOcean Token
+    pattern: '\bdo[opr]_v1_[a-f0-9]{64}\b'
+    severity: critical
+    description: Detects DigitalOcean personal, OAuth and refresh tokens
+    suggestion: Revoke the credential in DigitalOcean and load the new one from a secrets manager
+    keywords: ["dop_v1_", "doo_v1_", "dor_v1_"]
+    confidence: 0.99
+
+  - id: CLOUD-CLOUDFLARE-TOKEN
+    name: Cloudflare API Credential
+    pattern: '(?i)\b(?:cloudflare|cf)_(?:api_|global_)?(?:token|key)["\x27]?\s{0,5}[=:]\s{0,5}["\x27]?(?P<secret>[A-Za-z0-9_-]{37,53})(?![A-Za-z0-9_-])'
+    severity: high
+    description: Detects Cloudflare tokens and global keys assigned to a variable
+    suggestion: Revoke the credential in the Cloudflare dashboard and load the new one from a secrets manager
+    keywords: ["cloudflare", "cf_"]
+    confidence: 0.88
+    placeholders: true
+
+  - id: CLOUD-CLOUDFLARE-ORIGIN-CA
+    name: Cloudflare Origin CA Key
+    pattern: '\bv1\.0-[a-f0-9]{24}-[a-f0-9]{146}\b'
+    severity: high
+    description: Detects Cloudflare Origin CA keys
+    suggestion: Revoke the credential in the Cloudflare dashboard and load the new one from a secrets manager
+    keywords: ["v1.0-"]
+    confidence: 0.98
+
+  - id: CLOUD-DATABRICKS-TOKEN
+    name: Databricks Access Token
+    pattern: '\bdapi[a-f0-9]{32}(?:-\d)?\b'
+    severity: critical
+    description: Detects Databricks personal access tokens
+    suggestion: Revoke the credential in Databricks and load the new one from a secrets manager
+    keywords: ["dapi"]
+    confidence: 0.96
+
+  - id: CLOUD-PLANETSCALE-TOKEN
+    name: PlanetScale Credential
+    pattern: '(?<![A-Za-z0-9_-])pscale_(?:tkn|pw|oauth)_[A-Za-z0-9_.-]{32,64}'
+    severity: critical
+    description: Detects PlanetScale tokens and passwords
+    suggestion: Revoke the credential in PlanetScale and load the new one from a secrets manager
+    keywords: ["pscale_"]
+    confidence: 0.97
+
+  - id: CLOUD-SUPABASE-KEY
+    name: Supabase Secret Key
+    pattern: '(?<![A-Za-z0-9_-])(?:sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{30,60})(?![A-Za-z0-9_-])'
+    severity: critical
+    description: Detects Supabase access tokens and secret keys
+    suggestion: Revoke the credential in Supabase and load the new one from a secrets manager
+    keywords: ["sbp_", "sb_secret_"]
+    confidence: 0.96
+
+  - id: CLOUD-FLY-TOKEN
+    name: Fly.io Access Token
+    pattern: '(?<![A-Za-z0-9_-])(?:fo1_[A-Za-z0-9_-]{43}|fm[12][ar]?_[A-Za-z0-9+/=]{100,2000})'
+    severity: high
+    description: Detects Fly.io access tokens
+    suggestion: Revoke the credential in Fly.io and load the new one from a secrets manager
+    keywords: ["fo1_", "fm1", "fm2"]
+    confidence: 0.93
+
+  - id: CLOUD-HEROKU-TOKEN
+    name: Heroku API Token
+    pattern: '(?<![A-Za-z0-9_-])HRKU-[A-Za-z0-9_-]{36,70}(?![A-Za-z0-9_-])'
+    severity: high
+    description: Detects Heroku API tokens
+    suggestion: Revoke the credential in the Heroku dashboard and load the new one from a secrets manager
+    keywords: ["HRKU-"]
+    confidence: 0.97

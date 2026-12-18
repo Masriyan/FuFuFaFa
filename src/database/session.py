@@ -1,84 +1,83 @@
-"""
-Database session management for FuFuFaFa.
+"""Database access: PostgreSQL in production, any async SQLAlchemy URL in general."""
 
-Provides async session factory and initialization for PostgreSQL.
-"""
-
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
+from datetime import datetime
+from typing import Any
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from src.config import get_settings
-from src.database.models import Base
+from src.core.exceptions import DatabaseError
+from src.database.models import Base, FindingRecord, ScanRecord
 
-# Global engine and session factory
-_engine = None
-_async_session_factory = None
-
-
-def get_engine():
-    """Get or create the async database engine."""
-    global _engine
-    if _engine is None:
-        settings = get_settings()
-        _engine = create_async_engine(
-            settings.postgres_url,
-            echo=settings.debug,
-            pool_size=10,
-            max_overflow=20,
-            pool_pre_ping=True,
-        )
-    return _engine
-
-
-def get_session_factory() -> async_sessionmaker[AsyncSession]:
-    """Get or create the async session factory."""
-    global _async_session_factory
-    if _async_session_factory is None:
-        engine = get_engine()
-        _async_session_factory = async_sessionmaker(
-            engine,
-            class_=AsyncSession,
-            expire_on_commit=False,
-            autocommit=False,
-            autoflush=False,
-        )
-    return _async_session_factory
+FINDING_FIELDS = (
+    "fingerprint",
+    "rule_id",
+    "severity",
+    "title",
+    "description",
+    "suggestion",
+    "resource_id",
+    "resource_type",
+    "resource_arn",
+    "file_path",
+    "line_number",
+    "commit_hash",
+    "confidence",
+)
 
 
 @asynccontextmanager
-async def get_session() -> AsyncGenerator[AsyncSession, None]:
-    """
-    Get an async database session.
-    
-    Usage:
-        async with get_session() as session:
-            result = await session.execute(select(Scan))
-    """
-    session_factory = get_session_factory()
-    session = session_factory()
+async def get_session() -> AsyncIterator[AsyncSession]:
+    """Open a session and commit at the end. Tables are created when they are missing."""
+    engine = create_async_engine(get_settings().postgres_url)
     try:
-        yield session
-        await session.commit()
-    except Exception:
-        await session.rollback()
-        raise
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with AsyncSession(engine, expire_on_commit=False) as session, session.begin():
+            yield session
+    except (SQLAlchemyError, OSError) as e:
+        # The driver message can contain the connection URL.
+        raise DatabaseError(f"Database error: {type(e).__name__}. Is the database running?") from e
     finally:
-        await session.close()
+        await engine.dispose()
 
 
 async def init_db() -> None:
-    """Initialize the database by creating all tables."""
-    engine = get_engine()
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    """Create all tables."""
+    async with get_session():
+        pass
 
 
-async def close_db() -> None:
-    """Close the database engine."""
-    global _engine, _async_session_factory
-    if _engine is not None:
-        await _engine.dispose()
-        _engine = None
-        _async_session_factory = None
+async def save_scan(results: dict[str, Any]) -> int:
+    """Save a scan result. Returns the scan ID."""
+    scan = ScanRecord(
+        scan_type=results["scan_type"],
+        target=results["target"],
+        status=results["status"],
+        started_at=datetime.fromisoformat(results["started_at"]),
+        completed_at=(
+            datetime.fromisoformat(results["completed_at"]) if results.get("completed_at") else None
+        ),
+        severity_counts=results["severity_counts"],
+        errors=results["errors"],
+        details=results["metadata"],
+        findings=[
+            FindingRecord(**{k: f.get(k) for k in FINDING_FIELDS}, details=f.get("metadata") or {})
+            for f in results["findings"]
+        ],
+    )
+    async with get_session() as session:
+        session.add(scan)
+        await session.flush()
+        return scan.id
+
+
+async def list_scans(limit: int = 20) -> list[ScanRecord]:
+    """The newest scans, without their findings."""
+    async with get_session() as session:
+        query = select(ScanRecord).order_by(ScanRecord.id.desc()).limit(limit)
+        return list((await session.scalars(query)).all())

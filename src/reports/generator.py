@@ -1,50 +1,44 @@
 """
-Report generator for FuFuFaFa.
+Report generator: JSON, Markdown, HTML and SARIF 2.1.0.
 
-Generates comprehensive security audit reports in multiple formats:
-- JSON (machine-readable)
-- Markdown (documentation)
-- HTML (visual reports)
+Titles, paths and resource names come from scanned systems, so every one of them is
+escaped for its format. Files are readable by the owner only.
 """
 
 import json
-from datetime import datetime
+import os
+import re
+from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote
 
+from src import __version__
 from src.config import get_settings
-from src.core.logger import get_logger
+from src.core.exceptions import ConfigurationError
 
-logger = get_logger(__name__)
+SEVERITIES = ["critical", "high", "medium", "low", "info"]
+EXTENSIONS = {"json": "json", "markdown": "md", "html": "html", "sarif": "sarif"}
+PROJECT_URL = "https://github.com/Masriyan/FuFuFaFa"
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write a file that only the owner can read. Reports describe weaknesses."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(text)
 
 
 class ReportGenerator:
-    """
-    Security report generator.
-    
-    Generates reports from scan results in various formats with
-    executive summaries, detailed findings, and remediation guidance.
-    """
-    
-    def __init__(
-        self,
-        output_dir: Optional[str] = None,
-        report_format: Optional[str] = None,
-    ):
-        """
-        Initialize the report generator.
-        
-        Args:
-            output_dir: Directory to save reports
-            report_format: Default format (json, markdown, html)
-        """
+    """Turns a scan result dictionary into report files."""
+
+    def __init__(self, output_dir: Optional[str] = None, report_format: Optional[str] = None):
+        """Args left as None use the configured defaults."""
         settings = get_settings()
-        
         self.output_dir = Path(output_dir or settings.report_output_dir)
         self.report_format = report_format or settings.report_format
-        
-        # Ensure output directory exists
-        self.output_dir.mkdir(parents=True, exist_ok=True)
 
     def generate(
         self,
@@ -52,476 +46,332 @@ class ReportGenerator:
         report_name: Optional[str] = None,
         formats: Optional[list[str]] = None,
     ) -> list[Path]:
-        """
-        Generate reports from scan results.
-        
-        Args:
-            scan_results: Dictionary containing scan results
-            report_name: Optional name for the report
-            formats: List of formats to generate
-            
-        Returns:
-            List of paths to generated reports
-        """
+        """Write one file per format and return the paths."""
         formats = formats or [self.report_format]
-        timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-        report_name = report_name or f"fufufafa_report_{timestamp}"
-        
-        generated = []
-        
+        unknown = [f for f in formats if f not in EXTENSIONS]
+        if unknown:
+            raise ConfigurationError(
+                f"Unknown report format: {', '.join(unknown)}. Available: {', '.join(EXTENSIONS)}"
+            )
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        kind = re.sub(r"\W+", "_", str(scan_results.get("scan_type", "scan")))
+        name = report_name or f"fufufafa_{kind}_{stamp}"
+        paths = []
         for fmt in formats:
-            if fmt == "json":
-                path = self._generate_json(scan_results, report_name)
-            elif fmt == "markdown":
-                path = self._generate_markdown(scan_results, report_name)
-            elif fmt == "html":
-                path = self._generate_html(scan_results, report_name)
-            else:
-                logger.warning(f"Unknown format: {fmt}")
-                continue
-            
-            generated.append(path)
-            logger.info(f"Generated report: {path}")
-        
-        return generated
+            path = self.output_dir / f"{name}.{EXTENSIONS[fmt]}"
+            write_private(path, render(scan_results, fmt))
+            paths.append(path)
+        return paths
 
-    def _generate_json(self, results: dict, name: str) -> Path:
-        """Generate JSON report."""
-        path = self.output_dir / f"{name}.json"
-        
-        report = {
-            "report_info": {
-                "generated_at": datetime.utcnow().isoformat(),
-                "generator": "FuFuFaFa Security Audit Framework",
-                "version": "0.1.0",
-            },
-            "scan_results": results,
-        }
-        
-        path.write_text(json.dumps(report, indent=2, default=str))
-        return path
 
-    def _generate_markdown(self, results: dict, name: str) -> Path:
-        """Generate Markdown report."""
-        path = self.output_dir / f"{name}.md"
-        
-        findings = results.get("findings", [])
-        
-        # Build markdown content
-        lines = [
-            "# 🛡️ FuFuFaFa Security Audit Report",
+def render(results: dict[str, Any], fmt: str) -> str:
+    """Render a scan result as text in one format."""
+    return {
+        "json": _json,
+        "markdown": _markdown,
+        "html": _html,
+        "sarif": _sarif,
+    }[
+        fmt
+    ](results)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _sorted(results: dict[str, Any]) -> list[dict[str, Any]]:
+    def rank(finding: dict[str, Any]) -> int:
+        severity = finding.get("severity")
+        return SEVERITIES.index(severity) if severity in SEVERITIES else len(SEVERITIES)
+
+    return sorted(results.get("findings", []), key=rank)
+
+
+def _location(finding: dict[str, Any]) -> str:
+    path = str(finding.get("file_path") or "")
+    if path and finding.get("line_number"):
+        path += f":{finding['line_number']}"
+    if path and (finding.get("metadata") or {}).get("in_current_files") is False:
+        path += f" (only in git history, commit {str(finding.get('commit_hash'))[:12]})"
+    return path
+
+
+def _verdict(results: dict[str, Any]) -> str:
+    counts = results.get("severity_counts", {})
+    if results.get("errors"):
+        prefix = "Incomplete: some checks could not run. "
+    else:
+        prefix = ""
+    for severity, text in (
+        ("critical", "Critical issues were found. Act on them now."),
+        ("high", "High severity issues were found."),
+    ):
+        if counts.get(severity):
+            return prefix + text
+    if results.get("findings"):
+        return prefix + "Only issues of medium severity or lower were found."
+    return prefix + ("No issues in the checks that ran." if prefix else "No issues were found.")
+
+
+def _json(results: dict[str, Any]) -> str:
+    report = {
+        "report_info": {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generator": "FuFuFaFa",
+            "version": __version__,
+        },
+        "scan_results": results,
+    }
+    return json.dumps(report, indent=2, default=str, ensure_ascii=False) + "\n"
+
+
+# -- Markdown ------------------------------------------------------------------------
+
+
+def _md(value: Any) -> str:
+    """Escape text so it can break neither the layout nor inject HTML or links."""
+    text = " ".join(str(value).split())
+    return re.sub(r"([\\`*_\[\]<>|#~])", r"\\\1", text)
+
+
+def _code(value: Any) -> str:
+    text = " ".join(str(value).split()).replace("`", "'")
+    return f"`{text}`"
+
+
+def _markdown(results: dict[str, Any]) -> str:
+    counts = results.get("severity_counts", {})
+    findings = _sorted(results)
+    lines = [
+        "# FuFuFaFa Security Report",
+        "",
+        f"- **Target:** {_md(results.get('target', 'Unknown'))}",
+        f"- **Scan type:** {_md(results.get('scan_type', 'Unknown'))}",
+        f"- **Status:** {_md(results.get('status', 'Unknown'))}",
+        f"- **Generated:** {_now()}",
+        "",
+        "## Summary",
+        "",
+        _verdict(results),
+        "",
+        "| Severity | Count |",
+        "|---|---:|",
+        *(f"| {s.title()} | {counts.get(s, 0)} |" for s in SEVERITIES),
+        f"| **Total** | **{len(findings)}** |",
+        "",
+    ]
+    if results.get("errors"):
+        lines += ["## Checks that could not run", "", "| Area | Reason | Times |", "|---|---|---:|"]
+        lines += [
+            f"| {_md(e['component'])} | {_md(e['message'])} | {e['count']} |"
+            for e in results["errors"]
+        ] + [""]
+    for report in results.get("compliance", []):
+        lines += [
+            f"## {_md(report['framework'])}",
             "",
-            f"**Generated:** {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}",
-            f"**Target:** {results.get('target', 'Unknown')}",
-            f"**Scan Type:** {results.get('scan_type', 'Unknown')}",
-            f"**Status:** {results.get('status', 'Unknown')}",
+            f"{report['failed']} failed, {report['passed']} passed, "
+            f"{report['not_assessed']} not assessed. Only controls covered by FuFuFaFa are listed.",
             "",
-            "---",
-            "",
-            "## 📊 Executive Summary",
-            "",
+            "| Control | Title | Status | Findings |",
+            "|---|---|---|---:|",
         ]
-        
-        # Summary table
-        severity_counts = results.get("severity_counts", {})
-        total = results.get("total_findings", len(findings))
-        
-        lines.extend([
-            "| Severity | Count |",
-            "|----------|-------|",
-            f"| 🚨 Critical | {severity_counts.get('critical', 0)} |",
-            f"| ⚠️ High | {severity_counts.get('high', 0)} |",
-            f"| ⚡ Medium | {severity_counts.get('medium', 0)} |",
-            f"| 📝 Low | {severity_counts.get('low', 0)} |",
-            f"| ℹ️ Info | {severity_counts.get('info', 0)} |",
-            f"| **Total** | **{total}** |",
+        lines += [
+            f"| {_md(c['control_id'])} | {_md(c['title'])} | {c['status']} | {c['findings']} |"
+            for c in report["controls"]
+        ] + [""]
+    lines += ["## Findings", ""]
+    for number, f in enumerate(findings, 1):
+        lines += [
+            f"### {number}. [{str(f.get('severity', 'info')).upper()}] {_md(f.get('title'))}",
             "",
-        ])
-        
-        # Risk assessment
-        critical = severity_counts.get("critical", 0)
-        high = severity_counts.get("high", 0)
-        
-        if critical > 0:
-            risk_level = "🔴 **CRITICAL**"
-            risk_desc = "Immediate action required. Critical vulnerabilities found."
-        elif high > 0:
-            risk_level = "🟠 **HIGH**"
-            risk_desc = "Significant security issues require prompt attention."
-        elif total > 0:
-            risk_level = "🟡 **MODERATE**"
-            risk_desc = "Security improvements recommended."
-        else:
-            risk_level = "🟢 **LOW**"
-            risk_desc = "No significant security issues found."
-        
-        lines.extend([
-            f"**Overall Risk Level:** {risk_level}",
-            f"> {risk_desc}",
+            _md(f.get("description", "")),
             "",
-            "---",
-            "",
-            "## 🔍 Detailed Findings",
-            "",
-        ])
-        
-        # Group findings by severity
-        severity_order = ["critical", "high", "medium", "low", "info"]
-        findings_by_severity = {}
-        
-        for finding in findings:
-            sev = finding.get("severity", "info").lower()
-            if sev not in findings_by_severity:
-                findings_by_severity[sev] = []
-            findings_by_severity[sev].append(finding)
-        
-        severity_icons = {
-            "critical": "🚨",
-            "high": "⚠️",
-            "medium": "⚡",
-            "low": "📝",
-            "info": "ℹ️",
-        }
-        
-        for severity in severity_order:
-            sev_findings = findings_by_severity.get(severity, [])
-            if not sev_findings:
-                continue
-            
-            icon = severity_icons.get(severity, "📌")
-            lines.extend([
-                f"### {icon} {severity.upper()} ({len(sev_findings)})",
-                "",
-            ])
-            
-            for i, finding in enumerate(sev_findings, 1):
-                lines.extend([
-                    f"#### {i}. {finding.get('title', 'Unknown')}",
-                    "",
-                    f"**Rule ID:** `{finding.get('rule_id', 'N/A')}`",
-                    "",
-                    f"**Description:** {finding.get('description', 'No description')}",
-                    "",
-                ])
-                
-                if finding.get("resource_id"):
-                    lines.append(f"**Resource:** `{finding['resource_id']}`")
-                    lines.append("")
-                
-                if finding.get("file_path"):
-                    location = finding["file_path"]
-                    if finding.get("line_number"):
-                        location += f":{finding['line_number']}"
-                    lines.append(f"**Location:** `{location}`")
-                    lines.append("")
-                
-                if finding.get("suggestion"):
-                    lines.extend([
-                        "**Remediation:**",
-                        f"> {finding['suggestion']}",
-                        "",
-                    ])
-                
-                lines.append("---")
-                lines.append("")
-        
-        # Recommendations section
-        lines.extend([
-            "## 💡 Recommendations",
-            "",
-            "1. **Address Critical Issues First** - Focus on critical and high severity findings",
-            "2. **Rotate Compromised Credentials** - Immediately rotate any exposed secrets",
-            "3. **Apply Least Privilege** - Review and restrict overly permissive policies",
-            "4. **Enable Encryption** - Ensure data at rest and in transit is encrypted",
-            "5. **Monitor and Audit** - Enable CloudTrail, VPC Flow Logs, and access logging",
-            "",
-            "---",
-            "",
-            "*Report generated by [FuFuFaFa](https://github.com/Masriyan/FuFuFaFa) Security Audit Framework*",
-        ])
-        
-        path.write_text("\n".join(lines))
-        return path
+            f"- **Rule:** {_code(f.get('rule_id'))}",
+        ]
+        if f.get("resource_id"):
+            lines.append(f"- **Resource:** {_code(f['resource_id'])}")
+        if f.get("file_path"):
+            lines.append(f"- **Location:** {_code(_location(f))}")
+        if f.get("suggestion"):
+            lines.append(f"- **Fix:** {_md(f['suggestion'])}")
+        lines.append("")
+    if not findings:
+        lines += ["None.", ""]
+    lines += ["---", "", f"Generated by [FuFuFaFa]({PROJECT_URL}) {__version__}", ""]
+    return "\n".join(lines)
 
-    def _generate_html(self, results: dict, name: str) -> Path:
-        """Generate HTML report."""
-        path = self.output_dir / f"{name}.html"
-        
-        findings = results.get("findings", [])
-        severity_counts = results.get("severity_counts", {})
-        total = results.get("total_findings", len(findings))
-        
-        # Build HTML content
-        html = f'''<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>FuFuFaFa Security Report</title>
-    <style>
-        :root {{
-            --bg-primary: #0f172a;
-            --bg-secondary: #1e293b;
-            --bg-card: #334155;
-            --text-primary: #f8fafc;
-            --text-secondary: #94a3b8;
-            --accent-green: #22c55e;
-            --accent-red: #ef4444;
-            --accent-orange: #f97316;
-            --accent-yellow: #eab308;
-            --accent-blue: #3b82f6;
-        }}
-        
-        * {{
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }}
-        
-        body {{
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            background: var(--bg-primary);
-            color: var(--text-primary);
-            line-height: 1.6;
-        }}
-        
-        .container {{
-            max-width: 1200px;
-            margin: 0 auto;
-            padding: 2rem;
-        }}
-        
-        header {{
-            text-align: center;
-            padding: 2rem 0;
-            border-bottom: 1px solid var(--bg-card);
-            margin-bottom: 2rem;
-        }}
-        
-        .logo {{
-            font-size: 2.5rem;
-            font-weight: bold;
-            background: linear-gradient(135deg, var(--accent-green), var(--accent-blue));
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            margin-bottom: 0.5rem;
-        }}
-        
-        .meta {{
-            color: var(--text-secondary);
-            font-size: 0.9rem;
-        }}
-        
-        .summary-grid {{
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-            gap: 1rem;
-            margin-bottom: 2rem;
-        }}
-        
-        .summary-card {{
-            background: var(--bg-secondary);
-            padding: 1.5rem;
-            border-radius: 12px;
-            text-align: center;
-            border-left: 4px solid var(--accent-blue);
-        }}
-        
-        .summary-card.critical {{ border-color: var(--accent-red); }}
-        .summary-card.high {{ border-color: var(--accent-orange); }}
-        .summary-card.medium {{ border-color: var(--accent-yellow); }}
-        .summary-card.low {{ border-color: var(--accent-blue); }}
-        .summary-card.info {{ border-color: var(--text-secondary); }}
-        
-        .summary-value {{
-            font-size: 2rem;
-            font-weight: bold;
-        }}
-        
-        .summary-label {{
-            color: var(--text-secondary);
-            font-size: 0.85rem;
-            text-transform: uppercase;
-        }}
-        
-        .findings-section {{
-            margin-top: 2rem;
-        }}
-        
-        .section-title {{
-            font-size: 1.5rem;
-            margin-bottom: 1rem;
-            display: flex;
-            align-items: center;
-            gap: 0.5rem;
-        }}
-        
-        .finding {{
-            background: var(--bg-secondary);
-            border-radius: 12px;
-            padding: 1.5rem;
-            margin-bottom: 1rem;
-            border-left: 4px solid var(--accent-blue);
-        }}
-        
-        .finding.critical {{ border-color: var(--accent-red); }}
-        .finding.high {{ border-color: var(--accent-orange); }}
-        .finding.medium {{ border-color: var(--accent-yellow); }}
-        .finding.low {{ border-color: var(--accent-blue); }}
-        
-        .finding-header {{
-            display: flex;
-            justify-content: space-between;
-            align-items: flex-start;
-            margin-bottom: 1rem;
-        }}
-        
-        .finding-title {{
-            font-size: 1.1rem;
-            font-weight: 600;
-        }}
-        
-        .severity-badge {{
-            padding: 0.25rem 0.75rem;
-            border-radius: 20px;
-            font-size: 0.75rem;
-            font-weight: 600;
-            text-transform: uppercase;
-        }}
-        
-        .severity-badge.critical {{ background: var(--accent-red); }}
-        .severity-badge.high {{ background: var(--accent-orange); }}
-        .severity-badge.medium {{ background: var(--accent-yellow); color: #000; }}
-        .severity-badge.low {{ background: var(--accent-blue); }}
-        
-        .finding-body {{
-            color: var(--text-secondary);
-        }}
-        
-        .finding-meta {{
-            margin-top: 1rem;
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 0.5rem;
-            font-size: 0.85rem;
-        }}
-        
-        .finding-meta code {{
-            background: var(--bg-card);
-            padding: 0.15rem 0.5rem;
-            border-radius: 4px;
-            font-family: monospace;
-        }}
-        
-        .suggestion {{
-            margin-top: 1rem;
-            padding: 1rem;
-            background: rgba(34, 197, 94, 0.1);
-            border-radius: 8px;
-            border-left: 3px solid var(--accent-green);
-        }}
-        
-        .suggestion-title {{
-            color: var(--accent-green);
-            font-weight: 600;
-            margin-bottom: 0.5rem;
-        }}
-        
-        footer {{
-            margin-top: 3rem;
-            padding-top: 2rem;
-            border-top: 1px solid var(--bg-card);
-            text-align: center;
-            color: var(--text-secondary);
-            font-size: 0.85rem;
-        }}
-    </style>
-</head>
-<body>
-    <div class="container">
-        <header>
-            <div class="logo">🛡️ FuFuFaFa</div>
-            <h1>Security Audit Report</h1>
-            <div class="meta">
-                <p>Target: {results.get('target', 'Unknown')}</p>
-                <p>Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}</p>
-            </div>
-        </header>
-        
-        <section class="summary-grid">
-            <div class="summary-card critical">
-                <div class="summary-value">{severity_counts.get('critical', 0)}</div>
-                <div class="summary-label">Critical</div>
-            </div>
-            <div class="summary-card high">
-                <div class="summary-value">{severity_counts.get('high', 0)}</div>
-                <div class="summary-label">High</div>
-            </div>
-            <div class="summary-card medium">
-                <div class="summary-value">{severity_counts.get('medium', 0)}</div>
-                <div class="summary-label">Medium</div>
-            </div>
-            <div class="summary-card low">
-                <div class="summary-value">{severity_counts.get('low', 0)}</div>
-                <div class="summary-label">Low</div>
-            </div>
-            <div class="summary-card info">
-                <div class="summary-value">{severity_counts.get('info', 0)}</div>
-                <div class="summary-label">Info</div>
-            </div>
-        </section>
-        
-        <section class="findings-section">
-            <h2 class="section-title">🔍 Findings ({total})</h2>
-'''
-        
-        # Add findings
-        for finding in sorted(findings, key=lambda x: ["critical", "high", "medium", "low", "info"].index(x.get("severity", "info").lower())):
-            severity = finding.get("severity", "info").lower()
-            html += f'''
-            <div class="finding {severity}">
-                <div class="finding-header">
-                    <div class="finding-title">{finding.get('title', 'Unknown')}</div>
-                    <span class="severity-badge {severity}">{severity}</span>
-                </div>
-                <div class="finding-body">
-                    <p>{finding.get('description', 'No description')}</p>
-                    <div class="finding-meta">
-                        <div><strong>Rule:</strong> <code>{finding.get('rule_id', 'N/A')}</code></div>
-'''
-            
-            if finding.get("resource_id"):
-                html += f'                        <div><strong>Resource:</strong> <code>{finding["resource_id"]}</code></div>\n'
-            
-            if finding.get("file_path"):
-                location = finding["file_path"]
-                if finding.get("line_number"):
-                    location += f":{finding['line_number']}"
-                html += f'                        <div><strong>Location:</strong> <code>{location}</code></div>\n'
-            
-            html += '                    </div>\n'
-            
-            if finding.get("suggestion"):
-                html += f'''
-                    <div class="suggestion">
-                        <div class="suggestion-title">💡 Remediation</div>
-                        <p>{finding['suggestion']}</p>
-                    </div>
-'''
-            
-            html += '                </div>\n            </div>\n'
-        
-        html += '''
-        </section>
-        
-        <footer>
-            <p>Generated by FuFuFaFa Security Audit Framework v0.1.0</p>
-            <p>Framework for Unified Flaw & Fault Auditing</p>
-        </footer>
-    </div>
-</body>
-</html>
-'''
-        
-        path.write_text(html)
-        return path
+
+# -- HTML ----------------------------------------------------------------------------
+
+_CSS = """
+:root{--bg:#f6f7f9;--card:#fff;--text:#1b2430;--muted:#586274;--line:#dde2ea;
+--critical:#a8071a;--high:#c2410c;--medium:#8a6100;--low:#1d5fa8;--info:#586274}
+@media(prefers-color-scheme:dark){:root{--bg:#12161c;--card:#1b212a;--text:#e6eaf0;--muted:#9aa5b5;
+--line:#2d3643;--critical:#ff7b86;--high:#ff9b61;--medium:#e6bd4a;--low:#74b0f4;--info:#9aa5b5}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 system-ui,sans-serif}
+main{max-width:960px;margin:0 auto;padding:32px 20px 64px}
+h1{font-size:1.7rem;margin:0 0 8px}h2{font-size:1.2rem;margin:40px 0 12px}
+h3{font-size:1rem;margin:0 0 4px}p{margin:0 0 8px}
+.muted,dt{color:var(--muted)}
+.counts{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0;padding:0;list-style:none}
+.counts li{flex:1 1 110px;background:var(--card);border:1px solid var(--line);border-radius:8px;
+padding:12px 16px}
+.counts b{display:block;font-size:1.6rem;line-height:1.2}
+.f{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px 20px;
+margin:0 0 12px;break-inside:avoid}
+.sev{font-weight:600}
+.critical{color:var(--critical)}.high{color:var(--high)}.medium{color:var(--medium)}
+.low{color:var(--low)}.info{color:var(--info)}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px;margin:12px 0 0}
+dd{margin:0;min-width:0;overflow-wrap:anywhere}
+code{font:0.9em ui-monospace,monospace;overflow-wrap:anywhere}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;background:var(--card)}
+th,td{text-align:left;padding:8px 12px;border:1px solid var(--line);vertical-align:top}
+.warn{border-left:4px solid var(--high)}
+"""
+
+
+def _html(results: dict[str, Any]) -> str:
+    def e(value: Any) -> str:
+        return escape(str(value), quote=True)
+
+    def table(head: list[str], rows: list[list[Any]]) -> str:
+        top = "".join(f"<th>{e(h)}</th>" for h in head)
+        body = "".join("<tr>" + "".join(f"<td>{e(c)}</td>" for c in r) + "</tr>" for r in rows)
+        return f'<div class="scroll"><table><tr>{top}</tr>{body}</table></div>'
+
+    counts = results.get("severity_counts", {})
+    findings = _sorted(results)
+    parts = [
+        '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        # No scripts and no remote content can run, even if escaping had a gap.
+        '<meta http-equiv="Content-Security-Policy" '
+        "content=\"default-src 'none'; style-src 'unsafe-inline'\">"
+        f"<title>FuFuFaFa report: {e(results.get('target', ''))}</title>"
+        f"<style>{_CSS}</style></head>"
+        "<body><main><h1>Security report</h1>"
+        f"<p><code>{e(results.get('target', 'Unknown'))}</code></p>"
+        f'<p class="muted">{e(results.get("scan_type", ""))} scan, {_now()}</p>'
+        f"<p><strong>{e(_verdict(results))}</strong></p>",
+        '<ul class="counts">',
+        *(f'<li><b class="{s}">{int(counts.get(s, 0))}</b>{s.title()}</li>' for s in SEVERITIES),
+        "</ul>",
+    ]
+    if results.get("errors"):
+        rows = [[x["component"], x["message"], x["count"]] for x in results["errors"]]
+        parts += ["<h2>Checks that could not run</h2>", table(["Area", "Reason", "Times"], rows)]
+    for report in results.get("compliance", []):
+        rows = [
+            [c["control_id"], c["title"], c["status"], c["findings"]] for c in report["controls"]
+        ]
+        parts += [
+            f"<h2>{e(report['framework'])}</h2>",
+            f"<p>{report['failed']} failed, {report['passed']} passed, "
+            f"{report['not_assessed']} not assessed. "
+            "Only controls covered by FuFuFaFa are listed.</p>",
+            table(["Control", "Title", "Status", "Findings"], rows),
+        ]
+    parts.append(f"<h2>Findings ({len(findings)})</h2>")
+    for f in findings:
+        severity = f.get("severity") if f.get("severity") in SEVERITIES else "info"
+        facts = [
+            ("Rule", f.get("rule_id")),
+            ("Resource", f.get("resource_id")),
+            ("Location", _location(f)),
+        ]
+        details = "".join(
+            f"<dt>{label}</dt><dd><code>{e(value)}</code></dd>" for label, value in facts if value
+        )
+        if f.get("suggestion"):
+            details += f"<dt>Fix</dt><dd>{e(f['suggestion'])}</dd>"
+        parts.append(
+            f'<article class="f"><h3><span class="sev {severity}">{str(severity).title()}</span> '
+            f"{e(f.get('title', ''))}</h3><p>{e(f.get('description', ''))}</p><dl>{details}</dl>"
+            "</article>"
+        )
+    if not findings:
+        parts.append("<p>None.</p>")
+    parts.append(f'<p class="muted">FuFuFaFa {__version__}</p></main></body></html>\n')
+    return "".join(parts)
+
+
+# -- SARIF ---------------------------------------------------------------------------
+
+_LEVEL = {"critical": "error", "high": "error", "medium": "warning"}
+_SCORE = {"critical": "9.5", "high": "8.0", "medium": "5.5", "low": "3.0", "info": "0.0"}
+
+
+def _sarif(results: dict[str, Any]) -> str:
+    rules: dict[str, dict[str, Any]] = {}
+    items = []
+    for f in _sorted(results):
+        rule_id, severity = str(f.get("rule_id")), str(f.get("severity"))
+        rules.setdefault(
+            rule_id,
+            {
+                "id": rule_id,
+                "name": rule_id,
+                "shortDescription": {"text": str(f.get("title") or rule_id)},
+                "help": {"text": str(f.get("suggestion") or "Review this finding")},
+                "properties": {
+                    "security-severity": _SCORE.get(severity, "0.0"),
+                    "tags": ["security"],
+                },
+            },
+        )
+        # GitHub needs a file for every result. Cloud resources get a virtual path.
+        path = str(f.get("file_path") or f"{results.get('scan_type')}/{f.get('resource_id')}")
+        location: dict[str, Any] = {
+            "physicalLocation": {
+                "artifactLocation": {"uri": quote(path.lstrip("/"))},
+                "region": {"startLine": max(1, int(f.get("line_number") or 1))},
+            }
+        }
+        if f.get("resource_arn") or f.get("resource_id"):
+            name = str(f.get("resource_arn") or f.get("resource_id"))
+            location["logicalLocations"] = [{"fullyQualifiedName": name}]
+        items.append(
+            {
+                "ruleId": rule_id,
+                "level": _LEVEL.get(severity, "note"),
+                "message": {"text": str(f.get("description") or f.get("title"))},
+                "locations": [location],
+                "partialFingerprints": {"fufufafa/v1": str(f.get("fingerprint", ""))},
+            }
+        )
+    errors = results.get("errors", [])
+    run = {
+        "tool": {
+            "driver": {
+                "name": "FuFuFaFa",
+                "version": __version__,
+                "informationUri": PROJECT_URL,
+                "rules": list(rules.values()),
+            }
+        },
+        "invocations": [
+            {
+                "executionSuccessful": not errors,
+                "toolExecutionNotifications": [
+                    {"level": "warning", "message": {"text": f"{x['component']}: {x['message']}"}}
+                    for x in errors
+                ],
+            }
+        ],
+        "results": items,
+    }
+    return (
+        json.dumps(
+            {
+                "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+                "version": "2.1.0",
+                "runs": [run],
+            },
+            indent=2,
+        )
+        + "\n"
+    )

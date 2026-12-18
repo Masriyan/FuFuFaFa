@@ -1,0 +1,169 @@
+# DevOps, CI/CD, infrastructure and package registries
+#
+# Field reference: rules/README.md. Check your edits with: fufufafa rules validate
+
+rules:
+  # ----------------------------------------------------------------------
+  # SOURCE CONTROL AND CI/CD
+  # ----------------------------------------------------------------------
+
+  - id: DEVOPS-GITLAB-TOKEN
+    name: GitLab Runner, Deploy or Trigger Token
+    pattern: '(?<![A-Za-z0-9_-])gl(?:rt|dt|ptt|ft|soat|cbt|agent|imt|oas)-[A-Za-z0-9_-]{20,100}'
+    severity: high
+    description: Detects GitLab runner, deploy, trigger, feed and agent tokens
+    suggestion: Revoke the credential in GitLab and load the new one from a secrets manager
+    keywords: ["glrt-", "gldt-", "glptt-", "glft-", "glsoat-", "glcbt-", "glagent-", "glimt-", "gloas-"]
+    confidence: 0.97
+
+  - id: DEVOPS-ATLASSIAN-TOKEN
+    name: Atlassian API Token
+    pattern: '(?<![A-Za-z0-9_-])ATATT3[A-Za-z0-9_=-]{180,200}'
+    severity: high
+    description: Detects Atlassian API tokens for Jira and Confluence
+    suggestion: Revoke the credential in the Atlassian account and load the new one from a secrets manager
+    keywords: ["ATATT3"]
+    confidence: 0.98
+
+  - id: DEVOPS-BITBUCKET-TOKEN
+    name: Bitbucket Access Token
+    pattern: '(?<![A-Za-z0-9_-])(?:ATCTT3|ATBB)[A-Za-z0-9_=-]{28,200}'
+    severity: high
+    description: Detects Bitbucket access tokens and app passwords
+    suggestion: Revoke the credential in Bitbucket and load the new one from a secrets manager
+    keywords: ["ATCTT3", "ATBB"]
+    confidence: 0.92
+
+  # ----------------------------------------------------------------------
+  # INFRASTRUCTURE
+  # ----------------------------------------------------------------------
+
+  - id: DEVOPS-VAULT-TOKEN
+    name: HashiCorp Vault Token
+    pattern: '(?<![A-Za-z0-9_-])hv[sbr]\.[A-Za-z0-9_-]{24,300}'
+    severity: critical
+    description: Detects HashiCorp Vault service, batch and recovery tokens
+    suggestion: Revoke the token with vault token revoke and check the audit log
+    keywords: ["hvs.", "hvb.", "hvr."]
+    confidence: 0.96
+
+  - id: DEVOPS-TERRAFORM-CLOUD-TOKEN
+    name: Terraform Cloud Token
+    pattern: '(?<![A-Za-z0-9_-])[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{60,70}'
+    severity: critical
+    description: Detects Terraform Cloud and Enterprise API tokens
+    suggestion: Revoke the credential in HCP Terraform and load the new one from a secrets manager
+    keywords: [".atlasv1."]
+    confidence: 0.99
+
+  - id: DEVOPS-PULUMI-TOKEN
+    name: Pulumi Access Token
+    pattern: '\bpul-[a-f0-9]{40}\b'
+    severity: high
+    description: Detects Pulumi access tokens
+    suggestion: Revoke the credential in Pulumi Cloud and load the new one from a secrets manager
+    keywords: ["pul-"]
+    confidence: 0.97
+
+  - id: DEVOPS-DOPPLER-TOKEN
+    name: Doppler Token
+    pattern: '\bdp\.(?:pt|st|ct|sa|scim|audit)\.(?:[a-z0-9_-]{2,35}\.)?[A-Za-z0-9]{40,44}\b'
+    severity: critical
+    description: Detects Doppler tokens, which give access to other secrets
+    suggestion: Revoke the credential in Doppler and load the new one from a secrets manager
+    keywords: ["dp."]
+    confidence: 0.96
+
+  - id: DEVOPS-1PASSWORD-SERVICE-TOKEN
+    name: 1Password Service Account Token
+    pattern: '(?<![A-Za-z0-9_-])ops_eyJ[A-Za-z0-9+/_-]{200,2000}={0,2}'
+    severity: critical
+    description: Detects 1Password service account tokens
+    suggestion: Revoke the credential in 1Password and load the new one from a secrets manager
+    keywords: ["ops_eyJ"]
+    confidence: 0.98
+
+  - id: DEVOPS-AGE-SECRET-KEY
+    name: age Secret Key
+    pattern: '\bAGE-SECRET-KEY-1[0-9A-Z]{58}\b'
+    severity: critical
+    description: Detects age encryption private keys, used by SOPS
+    suggestion: Create a new key and re-encrypt every file that used this one
+    keywords: ["AGE-SECRET-KEY-1"]
+    confidence: 0.99
+
+  - id: DEVOPS-TAILSCALE-KEY
+    name: Tailscale Key
+    pattern: '(?<![A-Za-z0-9_-])tskey-(?:auth|api|client|webhook|scim)-[A-Za-z0-9]{6,30}-[A-Za-z0-9]{20,50}'
+    severity: high
+    description: Detects Tailscale auth, API and client keys
+    suggestion: Revoke the credential in the Tailscale admin console and load the new one from a secrets manager
+    keywords: ["tskey-"]
+    confidence: 0.98
+
+  - id: DEVOPS-KUBECONFIG-KEY
+    name: Kubeconfig Client Key
+    pattern: '\bclient-key-data\s*:\s*(?P<secret>[A-Za-z0-9+/]{100,10000}={0,2})'
+    severity: critical
+    description: Detects private keys embedded in kubeconfig files
+    suggestion: Remove the file and rotate the cluster credentials
+    keywords: ["client-key-data"]
+    confidence: 0.99
+
+  - id: DEVOPS-GRAFANA-TOKEN
+    name: Grafana Token
+    pattern: '(?<![A-Za-z0-9_-])(?:glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}|glc_[A-Za-z0-9+/]{32,400}={0,2})'
+    severity: high
+    description: Detects Grafana service account and cloud tokens
+    suggestion: Revoke the credential in Grafana and load the new one from a secrets manager
+    keywords: ["glsa_", "glc_"]
+    confidence: 0.97
+
+  - id: DEVOPS-SENTRY-TOKEN
+    name: Sentry Auth Token
+    pattern: '(?<![A-Za-z0-9_-])(?:sntrys_[A-Za-z0-9+/=_-]{60,500}|sntryu_[a-f0-9]{64})'
+    severity: high
+    description: Detects Sentry organisation and user tokens
+    suggestion: Revoke the credential in Sentry and load the new one from a secrets manager
+    keywords: ["sntrys_", "sntryu_"]
+    confidence: 0.97
+
+  - id: DEVOPS-NEWRELIC-KEY
+    name: New Relic User Key
+    pattern: '\bNRAK-[A-Z0-9]{27}\b'
+    severity: high
+    description: Detects New Relic user API keys
+    suggestion: Revoke the credential in New Relic and load the new one from a secrets manager
+    keywords: ["NRAK-"]
+    confidence: 0.98
+
+  # ----------------------------------------------------------------------
+  # PACKAGE REGISTRIES
+  # ----------------------------------------------------------------------
+
+  - id: DEVOPS-DOCKERHUB-TOKEN
+    name: Docker Hub Access Token
+    pattern: '(?<![A-Za-z0-9_-])dckr_(?:pat|oat)_[A-Za-z0-9_-]{27,40}(?![A-Za-z0-9_-])'
+    severity: high
+    description: Detects Docker Hub personal and organisation tokens
+    suggestion: Revoke the credential in Docker Hub and load the new one from a secrets manager
+    keywords: ["dckr_"]
+    confidence: 0.98
+
+  - id: DEVOPS-RUBYGEMS-KEY
+    name: RubyGems API Key
+    pattern: '\brubygems_[a-f0-9]{48}\b'
+    severity: high
+    description: Detects RubyGems API keys
+    suggestion: Revoke the credential in RubyGems.org and load the new one from a secrets manager
+    keywords: ["rubygems_"]
+    confidence: 0.99
+
+  - id: DEVOPS-ARTIFACTORY-KEY
+    name: JFrog Artifactory API Key
+    pattern: '\bAKCp[A-Za-z0-9]{69}\b'
+    severity: high
+    description: Detects JFrog Artifactory API keys
+    suggestion: Revoke the credential in Artifactory and load the new one from a secrets manager
+    keywords: ["AKCp"]
+    confidence: 0.97

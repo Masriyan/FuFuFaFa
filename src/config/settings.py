@@ -7,9 +7,12 @@ All settings use the FUFUFAFA_ prefix.
 
 from functools import lru_cache
 from typing import Optional
+from urllib.parse import quote
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from src import __version__
 
 
 class Settings(BaseSettings):
@@ -25,7 +28,6 @@ class Settings(BaseSettings):
 
     # Application
     app_name: str = "FuFuFaFa"
-    app_version: str = "0.1.0"
     debug: bool = False
     log_level: str = "INFO"
 
@@ -35,27 +37,19 @@ class Settings(BaseSettings):
     postgres_user: str = "fufufafa"
     postgres_password: str = "fufufafa_secret"
     postgres_db: str = "fufufafa"
+    # Full SQLAlchemy async URL. Overrides the postgres_* values when set.
+    database_url: Optional[str] = None
 
     @property
     def postgres_url(self) -> str:
-        """Construct PostgreSQL connection URL."""
+        """Database URL. Credentials are escaped, so '@' or '/' in a password is safe."""
+        if self.database_url:
+            return self.database_url
         return (
-            f"postgresql+asyncpg://{self.postgres_user}:{self.postgres_password}"
+            f"postgresql+asyncpg://{quote(self.postgres_user, safe='')}"
+            f":{quote(self.postgres_password, safe='')}"
             f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
         )
-
-    @property
-    def postgres_sync_url(self) -> str:
-        """Construct synchronous PostgreSQL connection URL for Alembic."""
-        return (
-            f"postgresql+psycopg2://{self.postgres_user}:{self.postgres_password}"
-            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
-        )
-
-    # Neo4j Graph Database
-    neo4j_uri: str = "bolt://localhost:7687"
-    neo4j_user: str = "neo4j"
-    neo4j_password: str = "neo4j_secret"
 
     # Redis
     redis_host: str = "localhost"
@@ -67,7 +61,8 @@ class Settings(BaseSettings):
     def redis_url(self) -> str:
         """Construct Redis connection URL."""
         if self.redis_password:
-            return f"redis://:{self.redis_password}@{self.redis_host}:{self.redis_port}/{self.redis_db}"
+            password = quote(self.redis_password, safe="")
+            return f"redis://:{password}@{self.redis_host}:{self.redis_port}/{self.redis_db}"
         return f"redis://{self.redis_host}:{self.redis_port}/{self.redis_db}"
 
     # Celery
@@ -93,24 +88,35 @@ class Settings(BaseSettings):
     aws_assume_role_arn: Optional[str] = None
 
     # Scanning Configuration
-    max_concurrent_scans: int = Field(default=5, ge=1, le=50)
-    scan_timeout: int = Field(default=3600, ge=60, le=86400)  # 1 hour default, max 24 hours
-    max_findings_per_scan: int = Field(default=10000, ge=100, le=100000)
+    max_concurrent_scans: int = Field(default=5, ge=1, le=50)  # parallel AWS region workers
+    scan_timeout: int = Field(default=3600, ge=60, le=86400)  # Celery limit, Checkov and Trivy
 
     # Secret Scanner Configuration
     secret_entropy_threshold: float = Field(default=4.5, ge=3.0, le=6.0)
     secret_max_file_size_mb: int = Field(default=10, ge=1, le=100)
     secret_scan_git_history: bool = True
-    secret_max_commits: int = Field(default=1000, ge=1, le=10000)
+    secret_max_commits: int = Field(default=1000, ge=1, le=1000000)
+    secret_rules_path: Optional[str] = None  # extra rule file or directory
+    git_token: Optional[str] = None  # used to clone private https repositories
 
     # IaC Scanner Configuration
-    iac_checkov_enabled: bool = True
     iac_skip_checks: list[str] = Field(default_factory=list)
     iac_custom_rules_path: Optional[str] = None
 
     # Report Configuration
     report_output_dir: str = "./reports"
-    report_format: str = "json"  # json, markdown, html
+    report_format: str = "json"  # json, markdown, html, sarif
+
+    # Webhook notification (sent with --notify)
+    webhook_url: Optional[str] = None
+    webhook_type: str = "generic"  # slack, teams, discord, pagerduty, generic
+    webhook_min_severity: str = "high"
+    webhook_secret: Optional[str] = None  # HMAC key (generic) or routing key (PagerDuty)
+
+    @property
+    def app_version(self) -> str:
+        """Application version."""
+        return __version__
 
     @field_validator("log_level")
     @classmethod
@@ -126,7 +132,7 @@ class Settings(BaseSettings):
     @classmethod
     def validate_report_format(cls, v: str) -> str:
         """Validate report format."""
-        valid_formats = {"json", "markdown", "html"}
+        valid_formats = {"json", "markdown", "html", "sarif"}
         v_lower = v.lower()
         if v_lower not in valid_formats:
             raise ValueError(f"report_format must be one of {valid_formats}")

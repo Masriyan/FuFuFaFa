@@ -28,9 +28,7 @@ class ConfigurationError(FuFuFaFaError):
 class ScanError(FuFuFaFaError):
     """Raised when a scan fails."""
 
-    def __init__(
-        self, message: str, scan_type: str | None = None, details: dict | None = None
-    ):
+    def __init__(self, message: str, scan_type: str | None = None, details: dict | None = None):
         super().__init__(message, details)
         self.scan_type = scan_type
 
@@ -67,17 +65,9 @@ class ValidationError(FuFuFaFaError):
 class GitError(FuFuFaFaError):
     """Raised when Git operations fail."""
 
-    def __init__(
-        self, message: str, repository: str | None = None, details: dict | None = None
-    ):
+    def __init__(self, message: str, repository: str | None = None, details: dict | None = None):
         super().__init__(message, details)
         self.repository = repository
-
-
-class Neo4jError(FuFuFaFaError):
-    """Raised when Neo4j operations fail."""
-
-    pass
 
 
 class SecretScanError(ScanError):

@@ -5,11 +5,11 @@ Provides structured logging with Rich console output for beautiful CLI experienc
 """
 
 import logging
-import sys
 from typing import Optional
 
 from rich.console import Console
 from rich.logging import RichHandler
+from rich.markup import escape
 from rich.theme import Theme
 
 from src.config import get_settings
@@ -43,7 +43,7 @@ _loggers: dict[str, logging.Logger] = {}
 def setup_logging(log_level: Optional[str] = None) -> None:
     """
     Setup logging for the application.
-    
+
     Args:
         log_level: Override log level from settings
     """
@@ -61,8 +61,8 @@ def setup_logging(log_level: Optional[str] = None) -> None:
                 show_time=True,
                 show_path=settings.debug,
                 rich_tracebacks=True,
-                tracebacks_show_locals=settings.debug,
-                markup=True,
+                tracebacks_show_locals=False,  # locals may hold secrets
+                markup=False,
             )
         ],
     )
@@ -71,7 +71,6 @@ def setup_logging(log_level: Optional[str] = None) -> None:
     logging.getLogger("boto3").setLevel(logging.WARNING)
     logging.getLogger("botocore").setLevel(logging.WARNING)
     logging.getLogger("urllib3").setLevel(logging.WARNING)
-    logging.getLogger("neo4j").setLevel(logging.WARNING)
     logging.getLogger("git").setLevel(logging.WARNING)
     logging.getLogger("celery").setLevel(logging.INFO)
 
@@ -79,10 +78,10 @@ def setup_logging(log_level: Optional[str] = None) -> None:
 def get_logger(name: str) -> logging.Logger:
     """
     Get or create a logger with the given name.
-    
+
     Args:
         name: Logger name (usually __name__)
-        
+
     Returns:
         Configured logger instance
     """
@@ -95,7 +94,7 @@ def get_logger(name: str) -> logging.Logger:
 class ScanLogger:
     """
     Specialized logger for scan operations with progress tracking.
-    
+
     Provides methods for logging scan events with appropriate styling.
     """
 
@@ -107,13 +106,20 @@ class ScanLogger:
     def start(self) -> None:
         """Log scan start."""
         console.print(
-            f"[scan.start]🔍 Starting {self.scan_type.upper()} scan on: {self.target}[/]"
+            f"[scan.start]🔍 Starting {self.scan_type.upper()} scan on: {escape(self.target)}[/]"
         )
 
-    def end(self, findings_count: int) -> None:
-        """Log scan completion."""
-        if findings_count == 0:
-            console.print(f"[success]✅ {self.scan_type.upper()} scan completed - No issues found![/]")
+    def end(self, findings_count: int, errors: int = 0) -> None:
+        """Log scan completion. A scan with errors is never called clean."""
+        if errors:
+            console.print(
+                f"[warning]⚠️ {self.scan_type.upper()} scan INCOMPLETE - "
+                f"{findings_count} issue(s) found, {errors} check(s) could not run[/]"
+            )
+        elif findings_count == 0:
+            console.print(
+                f"[success]✅ {self.scan_type.upper()} scan completed - No issues found![/]"
+            )
         else:
             console.print(
                 f"[scan.end]📋 {self.scan_type.upper()} scan completed - "
@@ -130,19 +136,20 @@ class ScanLogger:
             "low": "📝",
             "info": "ℹ️",
         }.get(severity_lower, "📌")
-        
-        resource_text = f" ({resource})" if resource else ""
-        console.print(f"[finding.{severity_lower}]{icon} [{severity.upper()}] {title}{resource_text}[/]")
+
+        resource_text = f" ({escape(resource)})" if resource else ""
+        text = f"{icon} \\[{severity.upper()}] {escape(title)}{resource_text}"
+        console.print(f"[finding.{severity_lower}]{text}[/]")
 
     def error(self, message: str, exception: Optional[Exception] = None) -> None:
         """Log an error."""
-        self.logger.error(message, exc_info=exception is not None)
-        console.print(f"[error]❌ Error: {message}[/]")
+        self.logger.debug(message, exc_info=exception is not None)
+        console.print(f"[error]❌ Error: {escape(message)}[/]")
 
     def warning(self, message: str) -> None:
         """Log a warning."""
-        self.logger.warning(message)
-        console.print(f"[warning]⚠️ Warning: {message}[/]")
+        self.logger.debug(message)
+        console.print(f"[warning]⚠️ Warning: {escape(message)}[/]")
 
     def info(self, message: str) -> None:
         """Log an info message."""
@@ -151,8 +158,3 @@ class ScanLogger:
     def debug(self, message: str) -> None:
         """Log a debug message."""
         self.logger.debug(message)
-
-    def progress(self, current: int, total: int, message: str = "") -> None:
-        """Log progress update."""
-        percent = (current / total * 100) if total > 0 else 0
-        console.print(f"[dim]📊 Progress: {current}/{total} ({percent:.1f}%) {message}[/]")

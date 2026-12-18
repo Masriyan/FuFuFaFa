@@ -1,13 +1,8 @@
 """
-Container Security Scanner for FuFuFaFa.
+Container scanner: Dockerfiles, Kubernetes manifests and images (with Trivy).
 
-Scans container images and Kubernetes manifests for security issues.
-
-Features:
-- Docker image vulnerability scanning (via Trivy integration)
-- Kubernetes manifest security checks
-- Dockerfile best practices validation
-- Container runtime security analysis
+Files are parsed, not searched line by line. A Dockerfile instruction may span several
+lines, and a YAML comment such as "# privileged: true" is not a setting.
 """
 
 import asyncio
@@ -16,486 +11,583 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass, field
-from datetime import datetime
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+import yaml
+
 from src.config import get_settings
-from src.core.exceptions import ScanError
-from src.core.logger import ScanLogger, get_logger
+from src.core.exceptions import FuFuFaFaError, ScanError
+from src.core.logger import ScanLogger
 from src.scanners.base import BaseScanner, Finding, Severity
-from src.utils.progress import ScanProgress
+from src.scanners.secrets.detector import is_placeholder
 
-logger = get_logger(__name__)
-
-
-# Kubernetes security checks
-K8S_SECURITY_CHECKS = {
-    "privileged_container": {
-        "pattern": r"privileged\s*:\s*true",
-        "severity": Severity.CRITICAL,
-        "title": "Privileged Container",
-        "description": "Container runs with privileged mode enabled",
-        "suggestion": "Avoid running containers in privileged mode unless absolutely necessary",
-    },
-    "host_network": {
-        "pattern": r"hostNetwork\s*:\s*true",
-        "severity": Severity.HIGH,
-        "title": "Host Network Mode",
-        "description": "Container uses host network namespace",
-        "suggestion": "Use pod-specific network namespaces for isolation",
-    },
-    "host_pid": {
-        "pattern": r"hostPID\s*:\s*true",
-        "severity": Severity.HIGH,
-        "title": "Host PID Namespace",
-        "description": "Container shares host PID namespace",
-        "suggestion": "Avoid sharing host PID namespace",
-    },
-    "host_ipc": {
-        "pattern": r"hostIPC\s*:\s*true",
-        "severity": Severity.HIGH,
-        "title": "Host IPC Namespace",
-        "description": "Container shares host IPC namespace",
-        "suggestion": "Avoid sharing host IPC namespace",
-    },
-    "run_as_root": {
-        "pattern": r"runAsUser\s*:\s*0",
-        "severity": Severity.HIGH,
-        "title": "Container Runs as Root",
-        "description": "Container explicitly runs as root user",
-        "suggestion": "Run containers as non-root user",
-    },
-    "allow_privilege_escalation": {
-        "pattern": r"allowPrivilegeEscalation\s*:\s*true",
-        "severity": Severity.HIGH,
-        "title": "Privilege Escalation Allowed",
-        "description": "Container allows privilege escalation",
-        "suggestion": "Set allowPrivilegeEscalation to false",
-    },
-    "no_resource_limits": {
-        "pattern": r"resources\s*:\s*\{\s*\}",
-        "severity": Severity.MEDIUM,
-        "title": "No Resource Limits",
-        "description": "Container has no resource limits defined",
-        "suggestion": "Define CPU and memory limits for containers",
-    },
-    "latest_tag": {
-        "pattern": r"image\s*:\s*['\"]?[^:'\"\s]+:latest",
-        "severity": Severity.MEDIUM,
-        "title": "Using Latest Tag",
-        "description": "Container image uses 'latest' tag",
-        "suggestion": "Use specific image tags for reproducibility",
-    },
-    "no_security_context": {
-        "pattern": r"spec:\s*\n(?!.*securityContext)",
-        "severity": Severity.MEDIUM,
-        "title": "Missing Security Context",
-        "description": "Container spec missing security context",
-        "suggestion": "Define securityContext for pods and containers",
-    },
-    "secrets_in_env": {
-        "pattern": r"valueFrom\s*:\s*\n\s*secretKeyRef",
-        "severity": Severity.LOW,
-        "title": "Secrets via Environment",
-        "description": "Secrets exposed as environment variables",
-        "suggestion": "Consider using volume mounts for secrets instead",
-    },
+SKIPPED_DIRS = {".git", "node_modules", ".venv", "venv", "site-packages", ".terraform"}
+IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,510}\Z")
+SECRET_NAME = re.compile(
+    r"(?i)(?:^|_)(?:password|passwd|pwd|secret|token|api_?key|access_?key|private_?key)(?:$|_)"
+)
+WORKLOADS = {
+    "Pod",
+    "Deployment",
+    "StatefulSet",
+    "DaemonSet",
+    "ReplicaSet",
+    "ReplicationController",
+    "Job",
+    "CronJob",
 }
-
-# Dockerfile security checks
-DOCKERFILE_CHECKS = {
-    "root_user": {
-        "pattern": r"^USER\s+root\s*$",
-        "severity": Severity.HIGH,
-        "title": "Running as Root User",
-        "description": "Dockerfile explicitly sets USER to root",
-        "suggestion": "Create and use a non-root user",
-    },
-    "no_user_directive": {
-        "anti_pattern": r"^USER\s+",
-        "severity": Severity.MEDIUM,
-        "title": "No USER Directive",
-        "description": "Dockerfile does not specify a USER",
-        "suggestion": "Add USER directive to run as non-root",
-    },
-    "add_instead_of_copy": {
-        "pattern": r"^ADD\s+(?!https?://)",
-        "severity": Severity.LOW,
-        "title": "ADD Used Instead of COPY",
-        "description": "ADD instruction used for local files",
-        "suggestion": "Use COPY for local files, ADD only for URLs or tar extraction",
-    },
-    "latest_base_image": {
-        "pattern": r"^FROM\s+\S+:latest",
-        "severity": Severity.MEDIUM,
-        "title": "Latest Base Image Tag",
-        "description": "Base image uses 'latest' tag",
-        "suggestion": "Pin base image to specific version",
-    },
-    "curl_wget_install": {
-        "pattern": r"(curl|wget)\s+.*(http|https).*\|\s*(bash|sh)",
-        "severity": Severity.HIGH,
-        "title": "Piped Script Installation",
-        "description": "Script downloaded and piped to shell",
-        "suggestion": "Download and verify scripts before execution",
-    },
-    "apt_no_cleanup": {
-        "pattern": r"apt(-get)?\s+install(?!.*rm\s+-rf\s+/var/lib/apt)",
-        "severity": Severity.LOW,
-        "title": "APT Cache Not Cleaned",
-        "description": "apt-get install without cache cleanup",
-        "suggestion": "Add 'rm -rf /var/lib/apt/lists/*' after apt operations",
-    },
-    "expose_22": {
-        "pattern": r"^EXPOSE\s+22\b",
-        "severity": Severity.MEDIUM,
-        "title": "SSH Port Exposed",
-        "description": "Container exposes SSH port 22",
-        "suggestion": "Avoid SSH in containers; use kubectl exec or docker exec",
-    },
-    "env_secrets": {
-        "pattern": r"^ENV\s+\S*(password|secret|key|token)\S*\s*=",
-        "severity": Severity.CRITICAL,
-        "title": "Secrets in ENV",
-        "description": "Potential secrets hardcoded in ENV",
-        "suggestion": "Use build args or runtime secrets injection",
-    },
+DANGEROUS_CAPABILITIES = {
+    "ALL",
+    "SYS_ADMIN",
+    "NET_ADMIN",
+    "SYS_PTRACE",
+    "SYS_MODULE",
+    "DAC_OVERRIDE",
 }
 
 
 @dataclass
-class ContainerScanTarget:
-    """Container scan target information."""
-    
-    target_type: str  # "image", "dockerfile", "k8s_manifest", "directory"
-    path: str
-    name: Optional[str] = None
+class Instruction:
+    """One Dockerfile instruction, with continuation lines joined."""
+
+    name: str
+    value: str
+    line: int
+
+
+def parse_dockerfile(text: str) -> list[Instruction]:
+    """Split a Dockerfile into instructions."""
+    result: list[Instruction] = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        start = i
+        stripped = lines[i].strip()
+        i += 1
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = [stripped]
+        while parts[-1].endswith("\\") and i < len(lines):
+            parts[-1] = parts[-1][:-1]
+            following = lines[i].strip()
+            i += 1
+            # Comments and blank lines inside a continuation are dropped by Docker.
+            parts.append("\\" if not following or following.startswith("#") else following)
+        joined = " ".join(p for p in parts if p != "\\").strip()
+        # Here-documents: RUN <<EOF ... EOF
+        marker = re.search(r"<<-?\s*[\"']?(\w+)[\"']?", joined)
+        if marker and re.match(r"(?i)(run|copy|add)\b", joined):
+            body = []
+            while i < len(lines) and lines[i].strip() != marker[1]:
+                body.append(lines[i].strip())
+                i += 1
+            i += 1
+            joined += " ; " + " ; ".join(body)
+        name, _, value = joined.partition(" ")
+        result.append(Instruction(name.upper(), value.strip(), start + 1))
+    return result
+
+
+def image_is_unpinned(image: str) -> bool:
+    """True without a tag or with :latest. Digests and variables are left alone."""
+    if "@" in image or "$" in image:
+        return False
+    tag = image.rsplit("/", 1)[-1].partition(":")[2]
+    return tag in ("", "latest")
 
 
 class ContainerScanner(BaseScanner):
-    """
-    Container security scanner.
-    
-    Scans container images and configurations for:
-    - Vulnerabilities in container images (via Trivy)
-    - Security misconfigurations in Kubernetes manifests
-    - Dockerfile best practices violations
-    """
-    
+    """Scans images, Dockerfiles and Kubernetes manifests."""
+
     scanner_type = "container"
-    
-    # K8s manifest file patterns
-    K8S_PATTERNS = ("*.yaml", "*.yml", "*.json")
-    K8S_KEYWORDS = ("apiVersion", "kind", "metadata", "spec")
-    
-    def __init__(
-        self,
-        use_trivy: bool = True,
-        trivy_severity: str = "CRITICAL,HIGH,MEDIUM",
-        scan_k8s: bool = True,
-        scan_dockerfiles: bool = True,
-        debug: bool = False,
-        show_progress: bool = True,
-    ):
-        """
-        Initialize the container scanner.
-        
-        Args:
-            use_trivy: Use Trivy for image scanning if available
-            trivy_severity: Minimum severity for Trivy findings
-            scan_k8s: Scan Kubernetes manifests
-            scan_dockerfiles: Scan Dockerfiles
-            debug: Enable debug mode
-            show_progress: Show progress bar
-        """
+
+    def __init__(self, trivy_severity: str = "CRITICAL,HIGH,MEDIUM"):
+        """``trivy_severity``: severities that Trivy reports for images."""
         super().__init__()
-        
-        self.use_trivy = use_trivy
         self.trivy_severity = trivy_severity
-        self.scan_k8s = scan_k8s
-        self.scan_dockerfiles = scan_dockerfiles
-        self.debug = debug
-        self.show_progress = show_progress
-        
-        self._trivy_available = self._check_trivy()
-        self._scan_logger: Optional[ScanLogger] = None
-        self._progress: Optional[ScanProgress] = None
-        self._stats = {
-            "images_scanned": 0,
-            "manifests_scanned": 0,
-            "dockerfiles_scanned": 0,
-            "vulnerabilities_found": 0,
-        }
-    
-    def _check_trivy(self) -> bool:
-        """Check if Trivy is installed."""
-        return shutil.which("trivy") is not None
-    
+        self.timeout = get_settings().scan_timeout
+        self._stats: dict[str, int] = {}
+        self._log = ScanLogger("container", "")
+
     async def scan(self, target: str) -> dict[str, Any]:
-        """
-        Scan container target for security issues.
-        
-        Args:
-            target: Image name, directory path, or file path
-            
-        Returns:
-            Scan results dictionary
-        """
-        started_at = datetime.utcnow()
+        """Scan a Dockerfile, a manifest, a directory or an image name."""
+        return await asyncio.to_thread(self._scan, target)
+
+    def _scan(self, target: str) -> dict[str, Any]:
+        started_at = datetime.now(timezone.utc)
         self.clear_findings()
-        
-        self._scan_logger = ScanLogger("container", target)
-        self._scan_logger.start()
-        
+        self._stats = {"images_scanned": 0, "manifests_scanned": 0, "dockerfiles_scanned": 0}
+        self._log = ScanLogger("container", target)
+        self._log.start()
+        path = Path(target).expanduser()
         try:
-            # Determine target type
-            scan_target = self._identify_target(target)
-            self._debug_log(f"Target type: {scan_target.target_type}")
-            
-            if self.show_progress:
-                self._progress = ScanProgress(description="Container Scan")
-                self._progress.__enter__()
-            
-            try:
-                if scan_target.target_type == "image":
-                    await self._scan_image(scan_target)
-                elif scan_target.target_type == "dockerfile":
-                    await self._scan_dockerfile(scan_target)
-                elif scan_target.target_type == "k8s_manifest":
-                    await self._scan_k8s_manifest(scan_target)
-                elif scan_target.target_type == "directory":
-                    await self._scan_directory(scan_target)
-                else:
-                    raise ScanError(f"Unknown target type: {scan_target.target_type}")
-                    
-            finally:
-                if self._progress:
-                    self._progress.__exit__(None, None, None)
-                    if self.show_progress:
-                        self._progress.print_summary()
-                    self._progress = None
-            
-            result = self.create_result(
-                target=target,
-                started_at=started_at,
-                metadata={
-                    "target_type": scan_target.target_type,
-                    "trivy_available": self._trivy_available,
-                    **self._stats,
-                },
-            )
-            
-            self._scan_logger.end(len(self._findings))
-            return result.to_dict()
-            
+            if path.is_dir():
+                self._scan_directory(path.resolve())
+            elif path.is_file():
+                if not self._scan_file(path.resolve(), path.name):
+                    raise ScanError(f"Not a Dockerfile or Kubernetes manifest: {target}")
+            elif target.startswith((".", "/", "~")):
+                raise ScanError(f"Target path does not exist: {target}")
+            else:
+                self._scan_image(target)
+        except FuFuFaFaError:
+            raise
         except Exception as e:
-            self._scan_logger.error(f"Container scan failed: {e}", e)
-            raise ScanError(f"Container scan failed: {e}")
-    
-    def _identify_target(self, target: str) -> ContainerScanTarget:
-        """Identify the type of scan target."""
-        path = Path(target)
-        
-        # Check if it's a file
-        if path.is_file():
-            if path.name.lower() in ("dockerfile", "containerfile") or \
-               path.name.lower().startswith("dockerfile"):
-                return ContainerScanTarget("dockerfile", str(path), path.name)
-            
-            # Check for K8s manifest
-            if path.suffix.lower() in (".yaml", ".yml", ".json"):
-                content = path.read_text()
-                if any(kw in content for kw in self.K8S_KEYWORDS):
-                    return ContainerScanTarget("k8s_manifest", str(path), path.name)
-            
-            return ContainerScanTarget("file", str(path), path.name)
-        
-        # Check if it's a directory
-        if path.is_dir():
-            return ContainerScanTarget("directory", str(path), path.name)
-        
-        # Assume it's a container image reference
-        return ContainerScanTarget("image", target, target)
-    
-    def _debug_log(self, message: str) -> None:
-        """Log debug message."""
-        if self.debug:
-            logger.debug(f"[CONTAINER] {message}")
-    
-    async def _scan_image(self, target: ContainerScanTarget) -> None:
-        """Scan container image using Trivy."""
-        if not self.use_trivy or not self._trivy_available:
-            self._debug_log("Trivy not available, skipping image scan")
-            self.add_finding(Finding(
-                rule_id="CONTAINER-NO-TRIVY",
-                severity=Severity.INFO,
-                title="Image Scanning Unavailable",
-                description=f"Trivy not installed; cannot scan image {target.path}",
-                resource_id=target.path,
-                resource_type="Container::Image",
-                suggestion="Install Trivy for container image vulnerability scanning",
-            ))
-            return
-        
-        self._debug_log(f"Scanning image with Trivy: {target.path}")
-        self._stats["images_scanned"] += 1
-        
+            raise ScanError(f"Container scan failed: {type(e).__name__}: {e}") from e
+        if not any(self._stats.values()):
+            self.add_error("container", "No Dockerfile or Kubernetes manifest was found")
+        result = self.create_result(
+            target=target, started_at=started_at, metadata=dict(self._stats)
+        )
+        self._log.end(result.total_findings, len(result.errors))
+        return result.to_dict()
+
+    def _scan_directory(self, root: Path) -> None:
+        for folder, dirs, names in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if d not in SKIPPED_DIRS)
+            for name in sorted(names):
+                path = Path(folder) / name
+                if path.is_file() and not path.is_symlink():
+                    self._scan_file(path, path.relative_to(root).as_posix())
+
+    def _scan_file(self, path: Path, shown: str) -> bool:
+        """Returns False when the file is neither a Dockerfile nor a manifest."""
+        name = path.name.lower()
+        docker = (
+            name in ("dockerfile", "containerfile")
+            or name.endswith(".dockerfile")
+            or (
+                name.startswith("dockerfile.")
+                and not name.endswith((".md", ".txt", ".dockerignore"))
+            )
+        )
+        if not docker and path.suffix.lower() not in (".yaml", ".yml", ".json"):
+            return False
         try:
-            # Run Trivy scan
-            result = subprocess.run(
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            self.add_error("container", "A file could not be read")
+            return False
+        if docker:
+            self._stats["dockerfiles_scanned"] += 1
+            self._check_dockerfile(text, shown)
+            return True
+        return self._check_manifest(text, shown)
+
+    def _add(
+        self,
+        rule_id: str,
+        severity: Severity,
+        title: str,
+        description: str,
+        suggestion: str,
+        path: str,
+        line: Optional[int] = None,
+        resource: Optional[str] = None,
+        extra: str = "",
+    ) -> None:
+        self.add_finding(
+            Finding(
+                rule_id=rule_id,
+                severity=severity,
+                title=title,
+                description=description,
+                file_path=path,
+                line_number=line,
+                resource_id=resource,
+                suggestion=suggestion,
+                metadata={"discriminator": extra} if extra else {},
+            )
+        )
+        self._log.finding(severity.value, title, resource or path)
+
+    # -- Dockerfile --------------------------------------------------------------
+
+    def _check_dockerfile(self, text: str, path: str) -> None:
+        instructions = parse_dockerfile(text)
+        stages: set[str] = set()
+        user: Optional[Instruction] = None
+        last_from: Optional[Instruction] = None
+        for item in instructions:
+            words = item.value.split()
+            if item.name == "FROM" and words:
+                image = next((w for w in words if not w.startswith("--")), "")
+                last_from, user = item, None  # each stage starts with the user of its image
+                if image.lower() not in stages and image != "scratch" and image_is_unpinned(image):
+                    self._add(
+                        "DOCKERFILE-UNPINNED-IMAGE",
+                        Severity.MEDIUM,
+                        "Base Image Not Pinned",
+                        f"Base image {image} has no fixed version",
+                        "Use a version tag, or better a digest",
+                        path,
+                        item.line,
+                        extra=image,
+                    )
+                if len(words) >= 3 and words[-2].lower() == "as":
+                    stages.add(words[-1].lower())
+            elif item.name == "USER":
+                user = item
+            elif item.name == "ADD" and words:
+                sources = [w for w in words if not w.startswith("--")][:-1]
+                if any(s.startswith("http://") for s in sources):
+                    self._add(
+                        "DOCKERFILE-ADD-HTTP",
+                        Severity.HIGH,
+                        "File Added Over Plain HTTP",
+                        "ADD downloads a file without encryption",
+                        "Use https and --checksum",
+                        path,
+                        item.line,
+                        extra=item.value,
+                    )
+                elif sources and not any(
+                    s.startswith(("https://", "git@", "<<"))
+                    or re.search(r"\.(?:tar|tgz|gz|bz2|xz|zst)\b", s)
+                    for s in sources
+                ):
+                    self._add(
+                        "DOCKERFILE-ADD-INSTEAD-OF-COPY",
+                        Severity.LOW,
+                        "ADD Used Instead of COPY",
+                        "ADD is used for local files",
+                        "Use COPY for local files",
+                        path,
+                        item.line,
+                        extra=item.value,
+                    )
+            elif item.name == "RUN":
+                if re.search(
+                    r"\b(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:/\S+/)?(?:ba|z|da|a)?sh\b",
+                    item.value,
+                ):
+                    self._add(
+                        "DOCKERFILE-CURL-PIPE-SH",
+                        Severity.HIGH,
+                        "Downloaded Script Run Directly",
+                        "A script is downloaded and passed straight to a shell",
+                        "Download the script, check its hash, then run it",
+                        path,
+                        item.line,
+                        extra=item.value,
+                    )
+                if re.search(r"\bchmod\s+(?:-R\s+)?(?:0?777|a\+rwx)\b", item.value):
+                    self._add(
+                        "DOCKERFILE-CHMOD-777",
+                        Severity.MEDIUM,
+                        "Files Writable by Everyone",
+                        "chmod 777 lets any process change these files",
+                        "Give write access only to the user that needs it",
+                        path,
+                        item.line,
+                        extra=item.value,
+                    )
+            elif item.name == "EXPOSE" and any(w.split("/")[0] == "22" for w in words):
+                self._add(
+                    "DOCKERFILE-EXPOSE-SSH",
+                    Severity.MEDIUM,
+                    "SSH Port Exposed",
+                    "The image exposes port 22",
+                    "Use docker exec or kubectl exec",
+                    path,
+                    item.line,
+                )
+            elif item.name in ("ENV", "ARG"):
+                self._check_env(item, path)
+        if last_from is None:
+            return
+        name = user.value.split(":")[0].strip().lower() if user else None
+        if name in (None, "root", "0"):
+            self._add(
+                "DOCKERFILE-ROOT-USER" if user else "DOCKERFILE-NO-USER",
+                Severity.HIGH if user else Severity.MEDIUM,
+                "Container Runs as Root",
+                "The final stage "
+                + (
+                    "switches to root"
+                    if user
+                    else "sets no USER, so it uses the "
+                    "user of the base image, which is normally root"
+                ),
+                "Create an unprivileged user and set it with USER",
+                path,
+                (user or last_from).line,
+            )
+
+    def _check_env(self, item: Instruction, path: str) -> None:
+        pairs = re.findall(r"([A-Za-z_]\w*)=(\"[^\"]*\"|'[^']*'|\S*)", item.value)
+        if not pairs and item.name == "ENV":  # old form: ENV NAME value
+            name, _, value = item.value.partition(" ")
+            pairs = [(name, value)]
+        for name, value in pairs:
+            value = value.strip("\"' ")
+            file_reference = name.upper().endswith(("_FILE", "_PATH", "_URL", "_NAME"))
+            if (
+                SECRET_NAME.search(name)
+                and not file_reference
+                and len(value) >= 4
+                and not is_placeholder(value)
+            ):
+                self._add(
+                    "DOCKERFILE-SECRET-IN-ENV",
+                    Severity.CRITICAL,
+                    "Secret Stored in Image",
+                    f"{item.name} {name} has a fixed value that stays readable in the image",
+                    "Pass secrets at run time, or use RUN --mount=type=secret during the build",
+                    path,
+                    item.line,
+                    extra=name,
+                )
+
+    # -- Kubernetes --------------------------------------------------------------
+
+    def _check_manifest(self, text: str, path: str) -> bool:
+        if "apiVersion" not in text or "kind" not in text:
+            return False
+        try:
+            documents = [d for d in yaml.safe_load_all(text) if isinstance(d, dict)]
+        except (yaml.YAMLError, ValueError):
+            self.add_error("container", "A manifest is not valid YAML (a Helm template?)")
+            return False
+        items = []
+        for document in documents:
+            nested = document.get("items") if document.get("kind") == "List" else None
+            items += (
+                [i for i in nested if isinstance(i, dict)]
+                if isinstance(nested, list)
+                else [document]
+            )
+        items = [i for i in items if i.get("apiVersion") and i.get("kind")]
+        if not items:
+            return False
+        self._stats["manifests_scanned"] += 1
+        for item in items:
+            if item["kind"] in WORKLOADS:
+                self._check_workload(item, path)
+        return True
+
+    def _check_workload(self, item: dict[str, Any], path: str) -> None:
+        resource = f"{item['kind']}/{_dict(item.get('metadata')).get('name', 'unnamed')}"
+        spec = _dict(item.get("spec"))
+        if item["kind"] == "CronJob":
+            spec = _dict(_dict(spec.get("jobTemplate")).get("spec"))
+        if item["kind"] != "Pod":
+            spec = _dict(_dict(spec.get("template")).get("spec"))
+
+        def add(rule: str, severity: Severity, title: str, text: str, fix: str, extra: str) -> None:
+            self._add(
+                f"K8S-{rule}",
+                severity,
+                title,
+                f"{resource}: {text}",
+                fix,
+                path,
+                None,
+                resource,
+                extra,
+            )
+
+        for key, label in (("hostNetwork", "network"), ("hostPID", "process"), ("hostIPC", "IPC")):
+            if spec.get(key) is True:
+                add(
+                    key.upper().replace("HOST", "HOST-"),
+                    Severity.HIGH,
+                    "Host Namespace Shared",
+                    f"the pod shares the {label} namespace of the node",
+                    f"Remove {key}",
+                    key,
+                )
+        for volume in spec.get("volumes") or []:
+            host = _dict(_dict(volume).get("hostPath")).get("path")
+            if host:
+                critical = (
+                    host.rstrip("/") in ("", "/etc", "/root", "/var/run", "/proc")
+                    or "docker.sock" in host
+                    or "containerd.sock" in host
+                )
+                add(
+                    "HOST-PATH",
+                    Severity.CRITICAL if critical else Severity.MEDIUM,
+                    "Host Directory Mounted",
+                    f"mounts {host} from the node",
+                    "Use a persistent volume instead",
+                    host,
+                )
+        pod = _dict(spec.get("securityContext"))
+        for name, container in _containers(spec):
+            own = _dict(container.get("securityContext"))
+            if own.get("privileged") is True:
+                add(
+                    "PRIVILEGED",
+                    Severity.CRITICAL,
+                    "Privileged Container",
+                    f"container {name} has full access to the node",
+                    "Remove privileged: true",
+                    name,
+                )
+            elif own.get("allowPrivilegeEscalation") is not False:
+                explicit = own.get("allowPrivilegeEscalation") is True
+                add(
+                    "PRIVILEGE-ESCALATION",
+                    Severity.HIGH if explicit else Severity.MEDIUM,
+                    "Privilege Escalation Allowed",
+                    f"container {name} may gain more privileges than its parent process",
+                    "Set allowPrivilegeEscalation: false",
+                    name,
+                )
+            uid = own.get("runAsUser", pod.get("runAsUser"))
+            if uid == 0:
+                add(
+                    "RUN-AS-ROOT",
+                    Severity.HIGH,
+                    "Container Runs as Root",
+                    f"container {name} runs with user ID 0",
+                    "Set a runAsUser above 10000",
+                    name,
+                )
+            elif uid is None and own.get("runAsNonRoot", pod.get("runAsNonRoot")) is not True:
+                add(
+                    "NON-ROOT-NOT-ENFORCED",
+                    Severity.MEDIUM,
+                    "Non-Root User Not Enforced",
+                    f"container {name} may run as root",
+                    "Set runAsNonRoot: true",
+                    name,
+                )
+            added = _dict(own.get("capabilities")).get("add") or []
+            risky = sorted(
+                {str(c).upper().removeprefix("CAP_") for c in added} & DANGEROUS_CAPABILITIES
+            )
+            if risky:
+                add(
+                    "CAPABILITIES",
+                    Severity.HIGH,
+                    "Dangerous Capabilities Added",
+                    f"container {name} adds {', '.join(risky)}",
+                    "Drop ALL, then add what is needed",
+                    name,
+                )
+            limits = _dict(_dict(container.get("resources")).get("limits"))
+            if "memory" not in limits:
+                add(
+                    "NO-MEMORY-LIMIT",
+                    Severity.LOW,
+                    "No Memory Limit",
+                    f"container {name} can use all memory of the node",
+                    "Set resources.limits.memory",
+                    name,
+                )
+            image = str(container.get("image") or "")
+            if image and image_is_unpinned(image):
+                add(
+                    "UNPINNED-IMAGE",
+                    Severity.MEDIUM,
+                    "Image Not Pinned",
+                    f"container {name} uses {image} without a fixed version",
+                    "Use a version tag or a digest",
+                    name,
+                )
+            for env in container.get("env") or []:
+                env = _dict(env)
+                key, value = str(env.get("name", "")), env.get("value")
+                if (
+                    isinstance(value, str)
+                    and len(value) >= 4
+                    and SECRET_NAME.search(key)
+                    and not is_placeholder(value)
+                ):
+                    add(
+                        "SECRET-IN-ENV",
+                        Severity.HIGH,
+                        "Secret Written in Manifest",
+                        f"container {name} sets {key} to a fixed value",
+                        "Use a Secret with " "secretKeyRef, then rotate the value",
+                        f"{name}/{key}",
+                    )
+
+    # -- images --------------------------------------------------------------------
+
+    def _scan_image(self, image: str) -> None:
+        if not IMAGE_NAME.match(image):
+            raise ScanError("Invalid image name, or the path does not exist")
+        trivy = shutil.which("trivy")
+        if not trivy:
+            raise ScanError("Trivy is needed to scan images: https://trivy.dev")
+        try:
+            run = subprocess.run(
                 [
-                    "trivy", "image",
-                    "--format", "json",
-                    "--severity", self.trivy_severity,
-                    target.path,
+                    trivy,
+                    "image",
+                    "--quiet",
+                    "--format",
+                    "json",
+                    "--scanners",
+                    "vuln",
+                    "--severity",
+                    self.trivy_severity,
+                    image,
                 ],
                 capture_output=True,
                 text=True,
-                timeout=300,  # 5 minute timeout
+                timeout=self.timeout,
+                encoding="utf-8",
+                errors="replace",
+                stdin=subprocess.DEVNULL,
             )
-            
-            if result.returncode != 0:
-                self._debug_log(f"Trivy error: {result.stderr}")
-                return
-            
-            # Parse results
-            trivy_results = json.loads(result.stdout)
-            await self._process_trivy_results(trivy_results, target)
-            
         except subprocess.TimeoutExpired:
-            self._debug_log("Trivy scan timed out")
-        except json.JSONDecodeError as e:
-            self._debug_log(f"Failed to parse Trivy output: {e}")
-        except Exception as e:
-            self._debug_log(f"Error running Trivy: {e}")
-    
-    async def _process_trivy_results(
-        self,
-        results: dict,
-        target: ContainerScanTarget,
-    ) -> None:
-        """Process Trivy scan results."""
-        for result in results.get("Results", []):
-            for vuln in result.get("Vulnerabilities", []):
-                self._stats["vulnerabilities_found"] += 1
-                
-                severity_map = {
-                    "CRITICAL": Severity.CRITICAL,
-                    "HIGH": Severity.HIGH,
-                    "MEDIUM": Severity.MEDIUM,
-                    "LOW": Severity.LOW,
-                    "UNKNOWN": Severity.INFO,
-                }
-                
-                self.add_finding(Finding(
-                    rule_id=f"VULN-{vuln.get('VulnerabilityID', 'UNKNOWN')}",
-                    severity=severity_map.get(vuln.get("Severity", "UNKNOWN"), Severity.INFO),
-                    title=f"Vulnerability: {vuln.get('VulnerabilityID', 'Unknown')}",
-                    description=vuln.get("Description", "No description available")[:500],
-                    resource_id=target.path,
-                    resource_type="Container::Image",
-                    suggestion=f"Upgrade {vuln.get('PkgName', 'package')} from {vuln.get('InstalledVersion', 'unknown')} to {vuln.get('FixedVersion', 'latest')}",
-                    metadata={
-                        "package": vuln.get("PkgName"),
-                        "installed_version": vuln.get("InstalledVersion"),
-                        "fixed_version": vuln.get("FixedVersion"),
-                        "cvss_score": vuln.get("CVSS", {}).get("nvd", {}).get("V3Score"),
-                    },
-                ))
-    
-    async def _scan_dockerfile(self, target: ContainerScanTarget) -> None:
-        """Scan Dockerfile for security issues."""
-        self._debug_log(f"Scanning Dockerfile: {target.path}")
-        self._stats["dockerfiles_scanned"] += 1
-        
+            raise ScanError(f"Trivy did not finish within {self.timeout} seconds") from None
         try:
-            content = Path(target.path).read_text()
-            lines = content.split("\n")
-            
-            for check_id, check in DOCKERFILE_CHECKS.items():
-                if "pattern" in check:
-                    pattern = re.compile(check["pattern"], re.IGNORECASE | re.MULTILINE)
-                    for i, line in enumerate(lines, 1):
-                        if pattern.search(line):
-                            self.add_finding(Finding(
-                                rule_id=f"DOCKERFILE-{check_id.upper()}",
-                                severity=check["severity"],
-                                title=check["title"],
-                                description=check["description"],
-                                file_path=target.path,
-                                line_number=i,
-                                suggestion=check["suggestion"],
-                            ))
-                            
-                elif "anti_pattern" in check:
-                    # Check for absence of pattern
-                    anti_pattern = re.compile(check["anti_pattern"], re.IGNORECASE | re.MULTILINE)
-                    if not anti_pattern.search(content):
-                        self.add_finding(Finding(
-                            rule_id=f"DOCKERFILE-{check_id.upper()}",
-                            severity=check["severity"],
-                            title=check["title"],
-                            description=check["description"],
-                            file_path=target.path,
-                            suggestion=check["suggestion"],
-                        ))
-                        
-        except Exception as e:
-            self._debug_log(f"Error scanning Dockerfile: {e}")
-    
-    async def _scan_k8s_manifest(self, target: ContainerScanTarget) -> None:
-        """Scan Kubernetes manifest for security issues."""
-        self._debug_log(f"Scanning K8s manifest: {target.path}")
-        self._stats["manifests_scanned"] += 1
-        
-        try:
-            content = Path(target.path).read_text()
-            
-            for check_id, check in K8S_SECURITY_CHECKS.items():
-                pattern = re.compile(check["pattern"], re.IGNORECASE | re.MULTILINE)
-                matches = list(pattern.finditer(content))
-                
-                for match in matches:
-                    # Find line number
-                    line_num = content[:match.start()].count("\n") + 1
-                    
-                    self.add_finding(Finding(
-                        rule_id=f"K8S-{check_id.upper()}",
-                        severity=check["severity"],
-                        title=check["title"],
-                        description=check["description"],
-                        file_path=target.path,
-                        line_number=line_num,
-                        suggestion=check["suggestion"],
-                    ))
-                    
-        except Exception as e:
-            self._debug_log(f"Error scanning K8s manifest: {e}")
-    
-    async def _scan_directory(self, target: ContainerScanTarget) -> None:
-        """Scan directory for Dockerfiles and K8s manifests."""
-        directory = Path(target.path)
-        
-        # Find Dockerfiles
-        if self.scan_dockerfiles:
-            for dockerfile in directory.rglob("Dockerfile*"):
-                if dockerfile.is_file():
-                    await self._scan_dockerfile(
-                        ContainerScanTarget("dockerfile", str(dockerfile), dockerfile.name)
+            if run.returncode != 0:
+                raise ValueError
+            report = json.loads(run.stdout)
+        except ValueError:
+            reason = (run.stderr.strip().splitlines() or ["no output"])[-1][:300]
+            raise ScanError(f"Trivy failed (exit code {run.returncode}): {reason}") from None
+        self._stats["images_scanned"] += 1
+        self.process_trivy(report, image)
+
+    def process_trivy(self, report: dict[str, Any], image: str) -> None:
+        """Convert a Trivy JSON report. Trivy writes null for empty lists."""
+        for result in report.get("Results") or []:
+            for vuln in result.get("Vulnerabilities") or []:
+                try:
+                    severity = Severity(str(vuln.get("Severity")).lower())
+                except ValueError:
+                    severity = Severity.INFO
+                package, fixed = vuln.get("PkgName"), vuln.get("FixedVersion")
+                self.add_finding(
+                    Finding(
+                        rule_id=vuln.get("VulnerabilityID") or "UNKNOWN",
+                        severity=severity,
+                        title=vuln.get("Title") or f"Vulnerability in {package}",
+                        description=(vuln.get("Description") or "No description available")[:500],
+                        resource_id=image,
+                        resource_type="Container::Image",
+                        suggestion=(
+                            f"Upgrade {package} to {fixed}"
+                            if fixed
+                            else f"No fixed version of {package} is available yet"
+                        ),
+                        metadata={
+                            "package": package,
+                            "installed_version": vuln.get("InstalledVersion"),
+                            "fixed_version": fixed,
+                            "discriminator": f"{result.get('Target')}|{package}",
+                        },
                     )
-        
-        # Find K8s manifests
-        if self.scan_k8s:
-            for pattern in self.K8S_PATTERNS:
-                for manifest in directory.rglob(pattern):
-                    if manifest.is_file():
-                        try:
-                            content = manifest.read_text()
-                            if any(kw in content for kw in self.K8S_KEYWORDS):
-                                await self._scan_k8s_manifest(
-                                    ContainerScanTarget("k8s_manifest", str(manifest), manifest.name)
-                                )
-                        except Exception:
-                            continue
+                )
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _containers(spec: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    for key in ("initContainers", "containers", "ephemeralContainers"):
+        for container in spec.get(key) or []:
+            if isinstance(container, dict):
+                yield str(container.get("name", "unnamed")), container

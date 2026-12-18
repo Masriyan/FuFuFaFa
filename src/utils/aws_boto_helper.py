@@ -4,12 +4,12 @@ AWS Boto3 helper utilities for FuFuFaFa.
 Provides session management, pagination handling, and rate limiting for AWS API calls.
 """
 
-from functools import lru_cache
+import threading
 from typing import Any, Generator, Optional
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError, BotoCoreError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from src.config import get_settings
 from src.core.exceptions import AWSError
@@ -21,7 +21,7 @@ logger = get_logger(__name__)
 class AWSClient:
     """
     AWS client wrapper with session management and utilities.
-    
+
     Provides a unified interface for AWS API operations with:
     - Profile/credentials management
     - Assume role support
@@ -39,7 +39,7 @@ class AWSClient:
     ):
         """
         Initialize AWS client.
-        
+
         Args:
             profile: AWS profile name (optional)
             region: AWS region (optional, uses config default)
@@ -47,24 +47,27 @@ class AWSClient:
             external_id: External ID for assume role (optional)
         """
         settings = get_settings()
-        
+
         self.profile = profile or settings.aws_profile
         self.region = region or settings.aws_region
         self.assume_role_arn = assume_role_arn or settings.aws_assume_role_arn
         self.external_id = external_id
-        
+
         # Configure retries
         self._config = Config(
             retries={
-                "max_attempts": 3,
+                "max_attempts": 8,
                 "mode": "adaptive",
             },
             connect_timeout=10,
             read_timeout=30,
         )
-        
+
         self._session: Optional[boto3.Session] = None
-        self._assumed_credentials: Optional[dict] = None
+        self._assumed_credentials: Optional[dict[str, Any]] = None
+        self._clients: dict[tuple[str, str], Any] = {}
+        # Creating clients is not thread-safe in boto3; using them is.
+        self._lock = threading.Lock()
 
     @property
     def session(self) -> boto3.Session:
@@ -85,20 +88,20 @@ class AWSClient:
                 )
         return self._session
 
-    def _get_assumed_credentials(self) -> dict:
+    def _get_assumed_credentials(self) -> dict[str, Any]:
         """Get credentials from assumed role."""
         if self._assumed_credentials is None:
             sts = self.session.client("sts", config=self._config)
-            
+
             assume_params = {
                 "RoleArn": self.assume_role_arn,
                 "RoleSessionName": "FuFuFaFaSession",
                 "DurationSeconds": 3600,
             }
-            
+
             if self.external_id:
                 assume_params["ExternalId"] = self.external_id
-            
+
             try:
                 response = sts.assume_role(**assume_params)
                 self._assumed_credentials = response["Credentials"]
@@ -108,141 +111,86 @@ class AWSClient:
                     service="sts",
                     operation="assume_role",
                     details={"role_arn": self.assume_role_arn},
-                )
-        
+                ) from e
+
         return self._assumed_credentials
 
     def get_client(self, service_name: str, region: Optional[str] = None) -> Any:
         """
         Get a boto3 client for the specified service.
-        
+
         Args:
             service_name: AWS service name (e.g., 's3', 'ec2', 'iam')
             region: Optional region override
-            
+
         Returns:
             Boto3 service client
         """
-        region = region or self.region
-        
-        if self.assume_role_arn:
-            creds = self._get_assumed_credentials()
-            return boto3.client(
-                service_name,
-                region_name=region,
-                aws_access_key_id=creds["AccessKeyId"],
-                aws_secret_access_key=creds["SecretAccessKey"],
-                aws_session_token=creds["SessionToken"],
-                config=self._config,
-            )
-        
-        return self.session.client(
-            service_name,
-            region_name=region,
-            config=self._config,
-        )
+        key = (service_name, region or self.region)
+        with self._lock:
+            if key not in self._clients:
+                self._clients[key] = self._create_client(*key)
+            return self._clients[key]
 
-    def get_resource(self, service_name: str, region: Optional[str] = None) -> Any:
-        """
-        Get a boto3 resource for the specified service.
-        
-        Args:
-            service_name: AWS service name
-            region: Optional region override
-            
-        Returns:
-            Boto3 service resource
-        """
-        region = region or self.region
-        
-        if self.assume_role_arn:
-            creds = self._get_assumed_credentials()
-            return boto3.resource(
-                service_name,
-                region_name=region,
-                aws_access_key_id=creds["AccessKeyId"],
-                aws_secret_access_key=creds["SecretAccessKey"],
-                aws_session_token=creds["SessionToken"],
-                config=self._config,
-            )
-        
-        return self.session.resource(
-            service_name,
-            region_name=region,
-            config=self._config,
-        )
+    def _create_client(self, service_name: str, region: str) -> Any:
+        try:
+            if self.assume_role_arn:
+                creds = self._get_assumed_credentials()
+                return boto3.client(
+                    service_name,
+                    region_name=region,
+                    aws_access_key_id=creds["AccessKeyId"],
+                    aws_secret_access_key=creds["SecretAccessKey"],
+                    aws_session_token=creds["SessionToken"],
+                    config=self._config,
+                )
+            return self.session.client(service_name, region_name=region, config=self._config)
+        except BotoCoreError as e:  # unknown profile, missing SSO session and similar
+            raise AWSError(f"Cannot create AWS client: {e}", service=service_name) from e
 
     def paginate(
         self,
         client: Any,
         operation: str,
         result_key: str,
-        **kwargs,
+        **kwargs: Any,
     ) -> Generator[Any, None, None]:
         """
         Paginate through AWS API results.
-        
+
         Args:
             client: Boto3 client
             operation: Operation name (e.g., 'list_buckets')
             result_key: Key in response containing results
             **kwargs: Additional arguments for the operation
-            
+
         Yields:
             Individual items from paginated results
         """
-        paginator = client.get_paginator(operation)
-        
-        try:
-            for page in paginator.paginate(**kwargs):
-                items = page.get(result_key, [])
-                yield from items
-        except ClientError as e:
-            raise AWSError(
-                f"Pagination failed for {operation}: {e}",
-                service=client.meta.service_model.service_name,
-                operation=operation,
-            )
+        for page in client.get_paginator(operation).paginate(**kwargs):
+            yield from page.get(result_key, [])
 
     def get_account_id(self) -> str:
         """Get the current AWS account ID."""
         sts = self.get_client("sts")
         try:
             response = sts.get_caller_identity()
-            return response["Account"]
+            return str(response["Account"])
         except (ClientError, BotoCoreError) as e:
             raise AWSError(
                 f"Failed to get account ID: {e}",
                 service="sts",
                 operation="get_caller_identity",
-            )
+            ) from e
 
-    def get_available_regions(self, service_name: str = "ec2") -> list[str]:
-        """
-        Get list of available regions for a service.
-        
-        Args:
-            service_name: Service to check regions for
-            
-        Returns:
-            List of region names
-        """
-        return self.session.get_available_regions(service_name)
-
-
-@lru_cache
-def get_aws_client(
-    profile: Optional[str] = None,
-    region: Optional[str] = None,
-) -> AWSClient:
-    """
-    Get a cached AWS client instance.
-    
-    Args:
-        profile: AWS profile name
-        region: AWS region
-        
-    Returns:
-        Cached AWSClient instance
-    """
-    return AWSClient(profile=profile, region=region)
+    def get_enabled_regions(self) -> list[str]:
+        """Regions that are enabled for this account."""
+        try:
+            regions = self.get_client("ec2").describe_regions()["Regions"]
+        except (ClientError, BotoCoreError) as e:
+            raise AWSError(
+                f"Failed to list regions: {e}. Pass --regions to choose them yourself",
+                service="ec2",
+                operation="describe_regions",
+            ) from e
+        return sorted(r["RegionName"] for r in regions)

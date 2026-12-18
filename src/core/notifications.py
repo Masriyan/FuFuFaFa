@@ -1,35 +1,33 @@
 """
-Webhook Notifications for FuFuFaFa.
+Webhook notifications for Slack, Microsoft Teams, Discord, PagerDuty and generic receivers.
 
-Sends notifications to external services when scans complete or
-critical findings are detected.
-
-Supported Integrations:
-- Slack
-- Microsoft Teams
-- Discord
-- PagerDuty
-- Generic Webhooks
+Only counts and the target name are sent, never the findings. A webhook URL is itself
+a secret, so it does not appear in errors or logs.
 """
 
+import hashlib
+import hmac
 import json
 from dataclasses import dataclass
-from datetime import datetime
 from enum import Enum
 from typing import Any, Optional
 
 import httpx
 
 from src.config import get_settings
-from src.core.logger import get_logger
-from src.scanners.base import Finding, Severity
+from src.core.exceptions import ConfigurationError, FuFuFaFaError
+from src.scanners.base import SEVERITY_ORDER, Severity
 
-logger = get_logger(__name__)
+PAGERDUTY_URL = "https://events.pagerduty.com/v2/enqueue"
+
+
+class NotificationError(FuFuFaFaError):
+    """Raised when a notification could not be delivered."""
 
 
 class WebhookType(str, Enum):
     """Supported webhook types."""
-    
+
     SLACK = "slack"
     TEAMS = "teams"
     DISCORD = "discord"
@@ -41,420 +39,132 @@ class WebhookType(str, Enum):
 class WebhookConfig:
     """
     Webhook configuration.
-    
-    Attributes:
-        name: Webhook name for logging
-        webhook_type: Type of webhook
-        url: Webhook URL
-        min_severity: Minimum severity to notify on
-        enabled: Whether webhook is active
-        headers: Additional HTTP headers
-        secret: Webhook secret for signing
+
+    ``secret`` is the PagerDuty routing key, or the HMAC-SHA256 key that signs generic
+    webhooks in the X-FuFuFaFa-Signature header.
     """
-    
-    name: str
+
     webhook_type: WebhookType
     url: str
     min_severity: Severity = Severity.HIGH
-    enabled: bool = True
-    headers: dict[str, str] | None = None
-    secret: str | None = None
+    secret: Optional[str] = None
+
+    @classmethod
+    def from_settings(cls) -> "WebhookConfig":
+        """Read the webhook from FUFUFAFA_WEBHOOK_* settings."""
+        settings = get_settings()
+        try:
+            kind = WebhookType(settings.webhook_type.lower())
+            severity = Severity(settings.webhook_min_severity.lower())
+        except ValueError as e:
+            raise ConfigurationError(f"Invalid webhook setting: {e}") from None
+        url = settings.webhook_url or (PAGERDUTY_URL if kind is WebhookType.PAGERDUTY else "")
+        if not url.startswith(("https://", "http://")):
+            raise ConfigurationError("Set FUFUFAFA_WEBHOOK_URL to use --notify")
+        if kind is WebhookType.PAGERDUTY and not settings.webhook_secret:
+            raise ConfigurationError("Set FUFUFAFA_WEBHOOK_SECRET to the PagerDuty routing key")
+        return cls(kind, url, severity, settings.webhook_secret)
 
 
-@dataclass 
-class NotificationPayload:
-    """
-    Notification content.
-    
-    Attributes:
-        title: Notification title
-        message: Message body
-        severity: Finding severity
-        scan_type: Type of scan
-        findings_count: Number of findings
-        critical_count: Critical findings count
-        high_count: High findings count
-        target: Scan target
-        timestamp: Notification time
-        metadata: Additional data
-    """
-    
-    title: str
-    message: str
-    severity: Severity
-    scan_type: str
-    findings_count: int
-    critical_count: int
-    high_count: int
-    target: str
-    timestamp: datetime
-    metadata: dict[str, Any] | None = None
+def highest_severity(results: dict[str, Any]) -> Optional[Severity]:
+    """The most severe level that has findings."""
+    counts = results.get("severity_counts", {})
+    return next((s for s in SEVERITY_ORDER if counts.get(s.value)), None)
 
 
-class NotificationService:
-    """
-    Notification service for sending alerts.
-    
-    Manages webhook configurations and sends notifications
-    to configured services.
-    """
-    
-    def __init__(self, webhooks: list[WebhookConfig] | None = None):
-        """
-        Initialize notification service.
-        
-        Args:
-            webhooks: List of webhook configurations
-        """
-        self.webhooks = webhooks or []
-        self._client = httpx.Client(timeout=30.0)
-    
-    def add_webhook(self, config: WebhookConfig) -> None:
-        """Add a webhook configuration."""
-        self.webhooks.append(config)
-    
-    async def notify_scan_complete(
-        self,
-        scan_results: dict[str, Any],
-        notify_all: bool = False,
-    ) -> list[dict[str, Any]]:
-        """
-        Send notifications for scan completion.
-        
-        Args:
-            scan_results: Scan result dictionary
-            notify_all: Send regardless of severity threshold
-            
-        Returns:
-            List of notification results
-        """
-        results = []
-        
-        # Build notification payload
-        critical = scan_results.get("severity_counts", {}).get("critical", 0)
-        high = scan_results.get("severity_counts", {}).get("high", 0)
-        total = scan_results.get("total_findings", 0)
-        
-        # Determine effective severity
-        if critical > 0:
-            severity = Severity.CRITICAL
-        elif high > 0:
-            severity = Severity.HIGH
-        else:
-            severity = Severity.MEDIUM
-        
-        payload = NotificationPayload(
-            title=f"FuFuFaFa Scan Complete: {scan_results.get('scan_type', 'Unknown')}",
-            message=self._build_message(scan_results),
-            severity=severity,
-            scan_type=scan_results.get("scan_type", "unknown"),
-            findings_count=total,
-            critical_count=critical,
-            high_count=high,
-            target=scan_results.get("target", "unknown"),
-            timestamp=datetime.utcnow(),
-            metadata=scan_results.get("metadata"),
-        )
-        
-        # Send to enabled webhooks
-        for webhook in self.webhooks:
-            if not webhook.enabled:
-                continue
-            
-            # Check severity threshold
-            if not notify_all:
-                if not self._meets_threshold(severity, webhook.min_severity):
-                    continue
-            
-            try:
-                result = await self._send_webhook(webhook, payload)
-                results.append({
-                    "webhook": webhook.name,
-                    "success": result,
-                    "type": webhook.webhook_type.value,
-                })
-            except Exception as e:
-                logger.error(f"Failed to send webhook {webhook.name}: {e}")
-                results.append({
-                    "webhook": webhook.name,
-                    "success": False,
-                    "error": str(e),
-                })
-        
-        return results
-    
-    def _meets_threshold(self, severity: Severity, threshold: Severity) -> bool:
-        """Check if severity meets or exceeds threshold."""
-        severity_order = [
-            Severity.INFO,
-            Severity.LOW,
-            Severity.MEDIUM,
-            Severity.HIGH,
-            Severity.CRITICAL,
-        ]
-        return severity_order.index(severity) >= severity_order.index(threshold)
-    
-    def _build_message(self, results: dict[str, Any]) -> str:
-        """Build notification message from results."""
-        counts = results.get("severity_counts", {})
-        lines = [
-            f"**Target**: {results.get('target', 'Unknown')}",
-            f"**Scan Type**: {results.get('scan_type', 'Unknown')}",
-            f"**Total Findings**: {results.get('total_findings', 0)}",
-            "",
-            "**Severity Breakdown**:",
-            f"  • Critical: {counts.get('critical', 0)}",
-            f"  • High: {counts.get('high', 0)}",
-            f"  • Medium: {counts.get('medium', 0)}",
-            f"  • Low: {counts.get('low', 0)}",
-        ]
-        return "\n".join(lines)
-    
-    async def _send_webhook(
-        self,
-        config: WebhookConfig,
-        payload: NotificationPayload,
-    ) -> bool:
-        """
-        Send notification to webhook.
-        
-        Args:
-            config: Webhook configuration
-            payload: Notification payload
-            
-        Returns:
-            True if successful
-        """
-        if config.webhook_type == WebhookType.SLACK:
-            return await self._send_slack(config, payload)
-        elif config.webhook_type == WebhookType.TEAMS:
-            return await self._send_teams(config, payload)
-        elif config.webhook_type == WebhookType.DISCORD:
-            return await self._send_discord(config, payload)
-        elif config.webhook_type == WebhookType.PAGERDUTY:
-            return await self._send_pagerduty(config, payload)
-        else:
-            return await self._send_generic(config, payload)
-    
-    async def _send_slack(
-        self,
-        config: WebhookConfig,
-        payload: NotificationPayload,
-    ) -> bool:
-        """Send Slack notification."""
-        color = self._severity_color(payload.severity, "slack")
-        
-        slack_payload = {
-            "attachments": [
-                {
-                    "color": color,
-                    "title": payload.title,
-                    "text": payload.message,
-                    "fields": [
-                        {
-                            "title": "Critical",
-                            "value": str(payload.critical_count),
-                            "short": True,
-                        },
-                        {
-                            "title": "High",
-                            "value": str(payload.high_count),
-                            "short": True,
-                        },
-                        {
-                            "title": "Total Findings",
-                            "value": str(payload.findings_count),
-                            "short": True,
-                        },
-                        {
-                            "title": "Target",
-                            "value": payload.target,
-                            "short": True,
-                        },
-                    ],
-                    "footer": "FuFuFaFa Security Scanner",
-                    "ts": int(payload.timestamp.timestamp()),
-                }
-            ]
-        }
-        
-        return await self._http_post(config.url, slack_payload, config.headers)
-    
-    async def _send_teams(
-        self,
-        config: WebhookConfig,
-        payload: NotificationPayload,
-    ) -> bool:
-        """Send Microsoft Teams notification."""
-        color = self._severity_color(payload.severity, "teams")
-        
-        teams_payload = {
-            "@type": "MessageCard",
-            "@context": "http://schema.org/extensions",
-            "themeColor": color,
-            "summary": payload.title,
-            "sections": [
-                {
-                    "activityTitle": payload.title,
-                    "facts": [
-                        {"name": "Target", "value": payload.target},
-                        {"name": "Scan Type", "value": payload.scan_type},
-                        {"name": "Critical", "value": str(payload.critical_count)},
-                        {"name": "High", "value": str(payload.high_count)},
-                        {"name": "Total", "value": str(payload.findings_count)},
-                    ],
-                    "markdown": True,
-                }
+def build_payload(config: WebhookConfig, results: dict[str, Any]) -> dict[str, Any]:
+    """Build the request body for a webhook type."""
+    counts = results.get("severity_counts", {})
+    severity = highest_severity(results)
+    incomplete = bool(results.get("errors"))
+    title = f"FuFuFaFa {results.get('scan_type')} scan: {results.get('total_findings', 0)} findings"
+    if incomplete:
+        title += " (incomplete)"
+    facts = [("Target", str(results.get("target")))]
+    facts += [(s.value.title(), str(counts.get(s.value, 0))) for s in SEVERITY_ORDER]
+    text = "\n".join(f"{k}: {v}" for k, v in facts)
+
+    if config.webhook_type is WebhookType.SLACK:
+        safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        return {
+            "text": title,
+            "blocks": [
+                {"type": "header", "text": {"type": "plain_text", "text": title[:150]}},
+                {"type": "section", "text": {"type": "mrkdwn", "text": safe[:2900]}},
             ],
         }
-        
-        return await self._http_post(config.url, teams_payload, config.headers)
-    
-    async def _send_discord(
-        self,
-        config: WebhookConfig,
-        payload: NotificationPayload,
-    ) -> bool:
-        """Send Discord notification."""
-        color = self._severity_color(payload.severity, "discord")
-        
-        discord_payload = {
-            "embeds": [
-                {
-                    "title": payload.title,
-                    "description": payload.message,
-                    "color": color,
-                    "fields": [
-                        {"name": "Critical", "value": str(payload.critical_count), "inline": True},
-                        {"name": "High", "value": str(payload.high_count), "inline": True},
-                        {"name": "Total", "value": str(payload.findings_count), "inline": True},
-                    ],
-                    "footer": {"text": "FuFuFaFa Security Scanner"},
-                    "timestamp": payload.timestamp.isoformat(),
-                }
-            ]
+    if config.webhook_type is WebhookType.TEAMS:
+        card = {
+            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+            "type": "AdaptiveCard",
+            "version": "1.4",
+            "body": [
+                {"type": "TextBlock", "text": title, "weight": "Bolder", "wrap": True},
+                {"type": "FactSet", "facts": [{"title": k, "value": v} for k, v in facts]},
+            ],
         }
-        
-        return await self._http_post(config.url, discord_payload, config.headers)
-    
-    async def _send_pagerduty(
-        self,
-        config: WebhookConfig,
-        payload: NotificationPayload,
-    ) -> bool:
-        """Send PagerDuty alert."""
-        severity_map = {
-            Severity.CRITICAL: "critical",
-            Severity.HIGH: "error",
-            Severity.MEDIUM: "warning",
-            Severity.LOW: "info",
-            Severity.INFO: "info",
+        return {
+            "type": "message",
+            "attachments": [
+                {"contentType": "application/vnd.microsoft.card.adaptive", "content": card},
+            ],
         }
-        
-        pd_payload = {
+    if config.webhook_type is WebhookType.DISCORD:
+        return {
+            "allowed_mentions": {"parse": []},  # a target named @everyone must not ping
+            "embeds": [{"title": title[:250], "description": text[:4000]}],
+        }
+    if config.webhook_type is WebhookType.PAGERDUTY:
+        level = {Severity.CRITICAL: "critical", Severity.HIGH: "error", Severity.MEDIUM: "warning"}
+        return {
             "routing_key": config.secret,
             "event_action": "trigger",
+            "dedup_key": f"fufufafa:{results.get('scan_type')}:{results.get('target')}"[:255],
             "payload": {
-                "summary": payload.title,
-                "severity": severity_map.get(payload.severity, "warning"),
+                "summary": title[:1000],
                 "source": "fufufafa",
-                "custom_details": {
-                    "target": payload.target,
-                    "scan_type": payload.scan_type,
-                    "findings_count": payload.findings_count,
-                    "critical_count": payload.critical_count,
-                    "high_count": payload.high_count,
-                },
+                "severity": level[severity] if severity in level else "info",
+                "custom_details": dict(facts),
             },
         }
-        
-        return await self._http_post(config.url, pd_payload, config.headers)
-    
-    async def _send_generic(
-        self,
-        config: WebhookConfig,
-        payload: NotificationPayload,
-    ) -> bool:
-        """Send generic webhook notification."""
-        generic_payload = {
-            "event": "scan_complete",
-            "title": payload.title,
-            "message": payload.message,
-            "severity": payload.severity.value,
-            "scan_type": payload.scan_type,
-            "target": payload.target,
-            "findings": {
-                "total": payload.findings_count,
-                "critical": payload.critical_count,
-                "high": payload.high_count,
-            },
-            "timestamp": payload.timestamp.isoformat(),
-            "metadata": payload.metadata,
-        }
-        
-        return await self._http_post(config.url, generic_payload, config.headers)
-    
-    def _severity_color(self, severity: Severity, platform: str) -> str | int:
-        """Get color for severity by platform."""
-        colors = {
-            "slack": {
-                Severity.CRITICAL: "#dc3545",
-                Severity.HIGH: "#fd7e14",
-                Severity.MEDIUM: "#ffc107",
-                Severity.LOW: "#17a2b8",
-                Severity.INFO: "#6c757d",
-            },
-            "teams": {
-                Severity.CRITICAL: "dc3545",
-                Severity.HIGH: "fd7e14",
-                Severity.MEDIUM: "ffc107",
-                Severity.LOW: "17a2b8",
-                Severity.INFO: "6c757d",
-            },
-            "discord": {
-                Severity.CRITICAL: 0xdc3545,
-                Severity.HIGH: 0xfd7e14,
-                Severity.MEDIUM: 0xffc107,
-                Severity.LOW: 0x17a2b8,
-                Severity.INFO: 0x6c757d,
-            },
-        }
-        return colors.get(platform, {}).get(severity, "#6c757d")
-    
-    async def _http_post(
-        self,
-        url: str,
-        payload: dict,
-        headers: dict[str, str] | None = None,
-    ) -> bool:
-        """Send HTTP POST request."""
-        try:
-            default_headers = {"Content-Type": "application/json"}
-            if headers:
-                default_headers.update(headers)
-            
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.post(
-                    url,
-                    json=payload,
-                    headers=default_headers,
-                )
-                response.raise_for_status()
-                return True
-                
-        except httpx.HTTPError as e:
-            logger.error(f"HTTP error sending webhook: {e}")
-            return False
-        except Exception as e:
-            logger.error(f"Error sending webhook: {e}")
-            return False
-    
-    def close(self) -> None:
-        """Close HTTP client."""
-        self._client.close()
-    
-    def __enter__(self) -> "NotificationService":
-        return self
-    
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.close()
+    return {
+        "event": "scan_complete",
+        "scan_type": results.get("scan_type"),
+        "target": results.get("target"),
+        "status": results.get("status"),
+        "severity": severity.value if severity else None,
+        "total_findings": results.get("total_findings", 0),
+        "severity_counts": counts,
+        "completed_at": results.get("completed_at"),
+    }
+
+
+def notify(
+    results: dict[str, Any],
+    config: Optional[WebhookConfig] = None,
+    transport: Optional[httpx.BaseTransport] = None,
+) -> bool:
+    """
+    Send a notification.
+
+    Returns False when nothing reached the severity threshold. An incomplete scan is
+    always announced. Raises NotificationError when delivery fails.
+    """
+    config = config or WebhookConfig.from_settings()
+    severity = highest_severity(results)
+    reached = severity is not None and severity.rank <= config.min_severity.rank
+    if not reached and not results.get("errors"):
+        return False
+    body = json.dumps(build_payload(config, results), default=str).encode()
+    headers = {"Content-Type": "application/json", "User-Agent": "FuFuFaFa"}
+    if config.webhook_type is WebhookType.GENERIC and config.secret:
+        digest = hmac.new(config.secret.encode(), body, hashlib.sha256).hexdigest()
+        headers["X-FuFuFaFa-Signature"] = f"sha256={digest}"
+    try:
+        with httpx.Client(timeout=15.0, transport=transport) as client:
+            response = client.post(config.url, content=body, headers=headers)
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        raise NotificationError(f"Notification failed: {type(e).__name__}") from None
+    if not response.is_success:
+        raise NotificationError(f"Notification failed: HTTP {response.status_code}")
+    return True

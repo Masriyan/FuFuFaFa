@@ -1,522 +1,458 @@
 """
-AWS IAM & Permission Analyzer for FuFuFaFa.
+IAM permission analyzer.
 
-Analyzes IAM policies and permissions to detect:
-- Privilege escalation paths
-- Overly permissive policies
-- Unused permissions
-- External trust relationships
+Reads all users, groups, roles and policies in one paginated call, then looks for
+overly broad policies, risky trust relationships, escalation paths and unused roles.
 """
 
-import json
-from datetime import datetime
+import asyncio
+from datetime import datetime, timezone
 from typing import Any, Optional
 
-from src.config import get_settings
-from src.core.exceptions import AWSError, IAMAnalysisError
-from src.core.logger import ScanLogger, get_logger
+from botocore.exceptions import BotoCoreError, ClientError
+
+from src.core.exceptions import AWSError, FuFuFaFaError, IAMAnalysisError
+from src.core.logger import ScanLogger
 from src.scanners.base import BaseScanner, Finding, Severity
+from src.scanners.iam_analyzer.graph import ADMIN, IAMGraph, Principal, action_matches, as_list
 from src.utils.aws_boto_helper import AWSClient
 
-logger = get_logger(__name__)
+UNUSED_DAYS = 90
 
+# Actions that let an identity gain permissions it was not given directly.
+ESCALATION_ACTIONS = (
+    "iam:CreateAccessKey",
+    "iam:CreateLoginProfile",
+    "iam:UpdateLoginProfile",
+    "iam:UpdateAssumeRolePolicy",
+    "iam:AttachUserPolicy",
+    "iam:AttachRolePolicy",
+    "iam:AttachGroupPolicy",
+    "iam:PutUserPolicy",
+    "iam:PutRolePolicy",
+    "iam:PutGroupPolicy",
+    "iam:AddUserToGroup",
+    "iam:CreatePolicyVersion",
+    "iam:SetDefaultPolicyVersion",
+    "iam:PassRole",
+    "lambda:UpdateFunctionCode",
+    "ssm:SendCommand",
+    "ssm:StartSession",
+)
 
-# Dangerous IAM actions for privilege escalation
-ESCALATION_ACTIONS = {
-    # Create new credentials
-    "iam:CreateAccessKey": "Can create access keys for any user",
-    "iam:CreateLoginProfile": "Can create console login for any user",
-    "iam:UpdateLoginProfile": "Can change password for any user",
-    
-    # Assume roles
-    "sts:AssumeRole": "Can assume roles with higher privileges",
-    "iam:UpdateAssumeRolePolicy": "Can modify who can assume roles",
-    
-    # Attach policies
-    "iam:AttachUserPolicy": "Can attach any policy to users",
-    "iam:AttachRolePolicy": "Can attach any policy to roles",
-    "iam:AttachGroupPolicy": "Can attach any policy to groups",
-    "iam:PutUserPolicy": "Can add inline policies to users",
-    "iam:PutRolePolicy": "Can add inline policies to roles",
-    "iam:PutGroupPolicy": "Can add inline policies to groups",
-    
-    # Modify policies
-    "iam:CreatePolicyVersion": "Can create new version of managed policies",
-    "iam:SetDefaultPolicyVersion": "Can set default policy version",
-    
-    # Pass roles
-    "iam:PassRole": "Can pass roles to AWS services",
-    
-    # Lambda
-    "lambda:CreateFunction": "Can create Lambda functions with any role",
-    "lambda:UpdateFunctionCode": "Can modify Lambda function code",
-    "lambda:InvokeFunction": "Can invoke Lambda functions",
-    
-    # EC2
-    "ec2:RunInstances": "Can launch EC2 instances with any role",
-    
-    # CloudFormation
-    "cloudformation:CreateStack": "Can create stacks with any role",
-    
-    # Glue
-    "glue:CreateDevEndpoint": "Can create dev endpoints with any role",
-    "glue:UpdateDevEndpoint": "Can update dev endpoint configurations",
-    
-    # Data Pipeline
-    "datapipeline:CreatePipeline": "Can create pipelines with any role",
-    
-    # SageMaker
-    "sagemaker:CreateNotebookInstance": "Can create notebooks with any role",
-}
-
-# Overly permissive patterns
-DANGEROUS_PATTERNS = [
-    ("*", "*", "Full admin access - allows all actions on all resources"),
-    ("iam:*", "*", "Full IAM access - can escalate privileges"),
-    ("s3:*", "*", "Full S3 access - can access all buckets"),
-    ("ec2:*", "*", "Full EC2 access - can manage all compute resources"),
-    ("lambda:*", "*", "Full Lambda access - can execute arbitrary code"),
-    ("*:*", "*", "Wildcard action pattern - extremely dangerous"),
-]
+BROAD_SERVICES = ("iam", "sts", "s3", "ec2", "lambda", "kms", "secretsmanager", "organizations")
 
 
 class IAMAnalyzer(BaseScanner):
-    """
-    AWS IAM permission analyzer.
-    
-    Analyzes IAM entities and policies to identify:
-    - Privilege escalation paths
-    - Overly permissive policies
-    - Unused permissions (with CloudTrail)
-    - External trust relationships
-    - Best practice violations
-    """
-    
+    """Analyzes IAM entities and policies."""
+
     scanner_type = "iam"
-    
+
     def __init__(
         self,
         profile: Optional[str] = None,
         check_escalation: bool = True,
         check_unused: bool = True,
-        debug: bool = False,
+        aws: Optional[AWSClient] = None,
     ):
         """
         Initialize the IAM analyzer.
-        
+
         Args:
             profile: AWS profile name
-            check_escalation: Check for privilege escalation paths
-            check_unused: Check for unused permissions (requires CloudTrail)
-            debug: Enable debug mode
+            check_escalation: Search for privilege escalation paths
+            check_unused: Report roles that were not used for 90 days
+            aws: Client to use instead of a new one
         """
         super().__init__()
-        
-        settings = get_settings()
-        
         self.profile = profile
         self.check_escalation = check_escalation
         self.check_unused = check_unused
-        self.debug = debug or settings.debug
-        
-        self._aws_client: Optional[AWSClient] = None
-        self._scan_logger: Optional[ScanLogger] = None
-        self._stats = {
-            "users_analyzed": 0,
-            "roles_analyzed": 0,
-            "groups_analyzed": 0,
-            "policies_analyzed": 0,
-            "escalation_paths": 0,
-        }
-        
-        # Cache for policy documents
-        self._policy_cache: dict[str, dict] = {}
+        self.graph: Optional[IAMGraph] = None
+        self._aws = aws
+        self._log = ScanLogger("iam", "")
 
     @property
     def aws(self) -> AWSClient:
-        """Get AWS client."""
-        if self._aws_client is None:
-            self._aws_client = AWSClient(profile=self.profile)
-        return self._aws_client
+        """AWS client, created on first use."""
+        if self._aws is None:
+            self._aws = AWSClient(profile=self.profile)
+        return self._aws
+
+    async def scan(self, target: str = "") -> dict[str, Any]:
+        """Analyze the account behind the configured credentials. ``target`` is not used."""
+        return await asyncio.to_thread(self._analyze)
 
     async def analyze(self) -> dict[str, Any]:
-        """
-        Analyze IAM permissions.
-        
-        Returns:
-            Dictionary containing analysis results
-        """
-        started_at = datetime.utcnow()
+        """Same as ``scan``."""
+        return await self.scan()
+
+    def _analyze(self) -> dict[str, Any]:
+        started_at = datetime.now(timezone.utc)
         self.clear_findings()
-        
-        target = f"AWS IAM (Profile: {self.profile or 'default'})"
-        self._scan_logger = ScanLogger("iam", target)
-        self._scan_logger.start()
-        
+        self._log = ScanLogger("iam", f"AWS IAM (profile: {self.profile or 'default'})")
+        self._log.start()
         try:
             account_id = self.aws.get_account_id()
-            self._debug_log(f"Analyzing IAM for account: {account_id}")
-            
-            iam = self.aws.get_client("iam")
-            
-            # Analyze users
-            await self._analyze_users(iam)
-            
-            # Analyze roles
-            await self._analyze_roles(iam)
-            
-            # Analyze groups
-            await self._analyze_groups(iam)
-            
-            # Check for privilege escalation paths
-            if self.check_escalation:
-                await self._check_escalation_paths(iam)
-            
-            # Create result
-            result = self.create_result(
-                target=target,
-                started_at=started_at,
-                metadata={
-                    "account_id": account_id,
-                    **self._stats,
-                },
-            )
-            
-            self._scan_logger.end(len(self._findings))
-            return result.to_dict()
-            
-        except AWSError:
+            details = self._fetch()
+            stats = self.analyze_details(details, account_id)
+        except FuFuFaFaError:
             raise
+        except (ClientError, BotoCoreError) as e:
+            raise AWSError(f"Cannot read IAM: {e}", service="iam") from e
         except Exception as e:
-            self._scan_logger.error(f"Analysis failed: {e}", e)
-            raise IAMAnalysisError(f"IAM analysis failed: {e}")
+            raise IAMAnalysisError(f"IAM analysis failed: {type(e).__name__}: {e}") from e
+        result = self.create_result(
+            target=f"AWS IAM {account_id}",
+            started_at=started_at,
+            metadata={"account_id": account_id, **stats},
+        )
+        self._log.end(result.total_findings, len(result.errors))
+        return result.to_dict()
 
-    def _debug_log(self, message: str) -> None:
-        """Log debug message if debug mode enabled."""
-        if self.debug:
-            logger.debug(f"[IAM ANALYZE] {message}")
+    def _fetch(self) -> dict[str, list[dict[str, Any]]]:
+        iam = self.aws.get_client("iam")
+        keys = ("UserDetailList", "GroupDetailList", "RoleDetailList", "Policies")
+        details: dict[str, list[dict[str, Any]]] = {k: [] for k in keys}
+        for page in iam.get_paginator("get_account_authorization_details").paginate():
+            for key in keys:
+                details[key].extend(page.get(key, []))
+        return details
 
-    async def _analyze_users(self, iam) -> None:
-        """Analyze IAM users."""
-        self._debug_log("Analyzing IAM users...")
-        
-        try:
-            users = list(self.aws.paginate(iam, "list_users", "Users"))
-            
-            for user in users:
-                self._stats["users_analyzed"] += 1
-                username = user["UserName"]
-                user_arn = user["Arn"]
-                
-                # Get user's policies
-                await self._analyze_entity_policies(iam, "user", username, user_arn)
-                
-                # Check inline policies
-                inline_policies = iam.list_user_policies(UserName=username)["PolicyNames"]
-                for policy_name in inline_policies:
-                    policy_doc = iam.get_user_policy(
-                        UserName=username, 
-                        PolicyName=policy_name
-                    )["PolicyDocument"]
-                    
-                    await self._analyze_policy_document(
-                        policy_doc,
-                        f"{username}/{policy_name}",
-                        "inline",
-                        user_arn,
-                    )
-                
-        except Exception as e:
-            self._debug_log(f"Error analyzing users: {e}")
+    def analyze_details(
+        self, details: dict[str, list[dict[str, Any]]], account_id: str
+    ) -> dict[str, int]:
+        """Analyze the output of get_account_authorization_details. No network access."""
+        managed: dict[str, list[dict[str, Any]]] = {}
+        for policy in details["Policies"]:
+            for version in policy.get("PolicyVersionList", []):
+                if version.get("IsDefaultVersion"):
+                    managed[policy["Arn"]] = _statements(version.get("Document"))
 
-    async def _analyze_roles(self, iam) -> None:
-        """Analyze IAM roles."""
-        self._debug_log("Analyzing IAM roles...")
-        
-        try:
-            roles = list(self.aws.paginate(iam, "list_roles", "Roles"))
-            
-            for role in roles:
-                self._stats["roles_analyzed"] += 1
-                role_name = role["RoleName"]
-                role_arn = role["Arn"]
-                
-                # Skip AWS service-linked roles
-                if role.get("Path", "").startswith("/aws-service-role/"):
+        attached_to: dict[str, list[str]] = {}
+        policies: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+
+        def collect(entity: dict[str, Any], inline_key: str, name: str) -> list[dict[str, Any]]:
+            """Register the policies of an entity and return all their statements."""
+            result = []
+            for item in entity.get("AttachedManagedPolicies", []):
+                arn = item["PolicyArn"]
+                if arn not in managed:
+                    self.add_error("iam", "A managed policy document could not be read")
                     continue
-                
-                # Check trust policy
-                trust_policy = role.get("AssumeRolePolicyDocument", {})
-                await self._analyze_trust_policy(trust_policy, role_name, role_arn)
-                
-                # Get role's policies
-                await self._analyze_entity_policies(iam, "role", role_name, role_arn)
-                
-                # Check inline policies
-                inline_policies = iam.list_role_policies(RoleName=role_name)["PolicyNames"]
-                for policy_name in inline_policies:
-                    policy_doc = iam.get_role_policy(
-                        RoleName=role_name, 
-                        PolicyName=policy_name
-                    )["PolicyDocument"]
-                    
-                    await self._analyze_policy_document(
-                        policy_doc,
-                        f"{role_name}/{policy_name}",
-                        "inline",
-                        role_arn,
-                    )
-                
-        except Exception as e:
-            self._debug_log(f"Error analyzing roles: {e}")
+                policies[arn] = (item["PolicyName"], managed[arn])
+                attached_to.setdefault(arn, []).append(name)
+                result += managed[arn]
+            for item in entity.get(inline_key, []):
+                key = f"{entity['Arn']}#{item['PolicyName']}"
+                policies[key] = (item["PolicyName"], _statements(item["PolicyDocument"]))
+                attached_to.setdefault(key, []).append(name)
+                result += policies[key][1]
+            return result
 
-    async def _analyze_groups(self, iam) -> None:
-        """Analyze IAM groups."""
-        self._debug_log("Analyzing IAM groups...")
-        
-        try:
-            groups = list(self.aws.paginate(iam, "list_groups", "Groups"))
-            
-            for group in groups:
-                self._stats["groups_analyzed"] += 1
-                group_name = group["GroupName"]
-                group_arn = group["Arn"]
-                
-                # Get group's policies
-                await self._analyze_entity_policies(iam, "group", group_name, group_arn)
-                
-        except Exception as e:
-            self._debug_log(f"Error analyzing groups: {e}")
+        groups = {}
+        for group in details["GroupDetailList"]:
+            statements = collect(group, "GroupPolicyList", f"group {group['GroupName']}")
+            groups[group["GroupName"]] = (group, statements)
 
-    async def _analyze_entity_policies(
-        self,
-        iam,
-        entity_type: str,
-        entity_name: str,
-        entity_arn: str,
-    ) -> None:
-        """Analyze attached policies for an IAM entity."""
-        try:
-            # Get attached managed policies
-            if entity_type == "user":
-                attached = iam.list_attached_user_policies(UserName=entity_name)
-            elif entity_type == "role":
-                attached = iam.list_attached_role_policies(RoleName=entity_name)
-            else:
-                attached = iam.list_attached_group_policies(GroupName=entity_name)
-            
-            for policy in attached.get("AttachedPolicies", []):
-                policy_arn = policy["PolicyArn"]
-                
-                # Get policy document
-                policy_doc = await self._get_policy_document(iam, policy_arn)
-                if policy_doc:
-                    await self._analyze_policy_document(
-                        policy_doc,
-                        policy["PolicyName"],
-                        "managed",
-                        entity_arn,
-                    )
-                    
-        except Exception as e:
-            self._debug_log(f"Error analyzing policies for {entity_type} {entity_name}: {e}")
+        principals = []
+        for user in details["UserDetailList"]:
+            principal = Principal(
+                user["Arn"],
+                user["UserName"],
+                "user",
+                collect(user, "UserPolicyList", f"user {user['UserName']}"),
+                self._boundary(user, managed),
+                managed_policies=_customer_managed(user),
+            )
+            for name in user.get("GroupList", []):
+                if name in groups:
+                    group, statements = groups[name]
+                    principal.statements = principal.statements + statements
+                    principal.groups.append(group["Arn"])
+                    principal.managed_policies += _customer_managed(group)
+            principals.append(principal)
 
-    async def _get_policy_document(self, iam, policy_arn: str) -> Optional[dict]:
-        """Get policy document (with caching)."""
-        if policy_arn in self._policy_cache:
-            return self._policy_cache[policy_arn]
-        
-        try:
-            policy = iam.get_policy(PolicyArn=policy_arn)["Policy"]
-            version_id = policy["DefaultVersionId"]
-            
-            version = iam.get_policy_version(
-                PolicyArn=policy_arn,
-                VersionId=version_id,
-            )["PolicyVersion"]
-            
-            doc = version["Document"]
-            self._policy_cache[policy_arn] = doc
-            self._stats["policies_analyzed"] += 1
-            
-            return doc
-            
-        except Exception as e:
-            self._debug_log(f"Error getting policy {policy_arn}: {e}")
-            return None
-
-    async def _analyze_policy_document(
-        self,
-        policy_doc: dict,
-        policy_name: str,
-        policy_type: str,
-        entity_arn: str,
-    ) -> None:
-        """Analyze a policy document for security issues."""
-        statements = policy_doc.get("Statement", [])
-        if isinstance(statements, dict):
-            statements = [statements]
-        
-        for statement in statements:
-            if statement.get("Effect") != "Allow":
-                continue
-            
-            actions = statement.get("Action", [])
-            if isinstance(actions, str):
-                actions = [actions]
-            
-            resources = statement.get("Resource", [])
-            if isinstance(resources, str):
-                resources = [resources]
-            
-            # Check for dangerous patterns
-            for action_pattern, resource_pattern, reason in DANGEROUS_PATTERNS:
-                if self._matches_pattern(actions, action_pattern) and \
-                   self._matches_pattern(resources, resource_pattern):
-                    
-                    self.add_finding(Finding(
-                        rule_id="IAM-OVERLY-PERMISSIVE",
-                        severity=Severity.HIGH,
-                        title="Overly Permissive IAM Policy",
-                        description=f"Policy {policy_name} ({policy_type}) attached to {entity_arn}: {reason}",
-                        resource_id=policy_name,
-                        resource_type="AWS::IAM::Policy",
-                        resource_arn=entity_arn,
-                        suggestion="Apply principle of least privilege - restrict to specific actions and resources",
-                        metadata={
-                            "actions": actions,
-                            "resources": resources,
-                            "policy_type": policy_type,
-                        },
-                    ))
-                    self._scan_logger.finding("high", "Overly Permissive Policy", policy_name)
-            
-            # Check for privilege escalation actions
-            for action in actions:
-                if action == "*":
-                    continue  # Already caught by dangerous patterns
-                
-                # Check if action matches any escalation action
-                for escalation_action, description in ESCALATION_ACTIONS.items():
-                    if self._action_matches(action, escalation_action):
-                        self._stats["escalation_paths"] += 1
-                        
-                        self.add_finding(Finding(
-                            rule_id="IAM-ESCALATION-RISK",
-                            severity=Severity.HIGH,
-                            title="Potential Privilege Escalation",
-                            description=f"Policy {policy_name} allows {escalation_action}: {description}",
-                            resource_id=policy_name,
-                            resource_type="AWS::IAM::Policy",
-                            resource_arn=entity_arn,
-                            suggestion=f"Review if {escalation_action} is necessary. Consider restricting with conditions.",
-                            metadata={
-                                "action": escalation_action,
-                                "risk_description": description,
-                            },
-                        ))
-            
-            # Check for NotAction/NotResource (often misused)
-            if "NotAction" in statement or "NotResource" in statement:
-                self.add_finding(Finding(
-                    rule_id="IAM-NOT-ACTION-USED",
-                    severity=Severity.MEDIUM,
-                    title="Policy Uses NotAction/NotResource",
-                    description=f"Policy {policy_name} uses NotAction or NotResource which can be dangerous if misconfigured",
-                    resource_id=policy_name,
-                    resource_type="AWS::IAM::Policy",
-                    resource_arn=entity_arn,
-                    suggestion="Review NotAction/NotResource usage carefully - it may allow unintended actions",
-                ))
-
-    async def _analyze_trust_policy(
-        self,
-        trust_policy: dict,
-        role_name: str,
-        role_arn: str,
-    ) -> None:
-        """Analyze role trust policy."""
-        statements = trust_policy.get("Statement", [])
-        if isinstance(statements, dict):
-            statements = [statements]
-        
-        for statement in statements:
-            if statement.get("Effect") != "Allow":
-                continue
-            
-            principal = statement.get("Principal", {})
-            
-            # Check for wildcard principal
-            if principal == "*" or principal.get("AWS") == "*":
-                self.add_finding(Finding(
-                    rule_id="IAM-TRUST-WILDCARD",
-                    severity=Severity.CRITICAL,
-                    title="Role Trust Policy Allows Any Principal",
-                    description=f"Role {role_name} trust policy allows any AWS principal to assume it",
-                    resource_id=role_name,
-                    resource_type="AWS::IAM::Role",
-                    resource_arn=role_arn,
-                    suggestion="Restrict trust policy to specific principals using conditions or explicit ARNs",
-                ))
-                self._scan_logger.finding("critical", "Trust Policy Wildcard", role_name)
-            
-            # Check for cross-account access without conditions
-            aws_principals = principal.get("AWS", [])
-            if isinstance(aws_principals, str):
-                aws_principals = [aws_principals]
-            
-            for aws_principal in aws_principals:
-                if isinstance(aws_principal, str) and "arn:aws" in aws_principal:
-                    # Extract account from ARN
-                    parts = aws_principal.split(":")
-                    if len(parts) >= 5:
-                        account = parts[4]
-                        
-                        # Check if no conditions are applied
-                        if not statement.get("Condition"):
-                            self.add_finding(Finding(
-                                rule_id="IAM-CROSS-ACCOUNT-NO-CONDITION",
-                                severity=Severity.MEDIUM,
-                                title="Cross-Account Trust Without Conditions",
-                                description=f"Role {role_name} allows cross-account access from {account} without conditions",
-                                resource_id=role_name,
-                                resource_type="AWS::IAM::Role",
-                                resource_arn=role_arn,
-                                suggestion="Add ExternalId or other conditions to cross-account trust policies",
-                                metadata={"external_account": account},
-                            ))
-
-    async def _check_escalation_paths(self, iam) -> None:
-        """Check for privilege escalation paths."""
-        self._debug_log("Checking privilege escalation paths...")
-        
-        # This is a simplified check - a full implementation would use graph analysis
-        # Check for dangerous action combinations
-        dangerous_combos = [
-            (["iam:PassRole", "ec2:RunInstances"], "Can launch EC2 with elevated role"),
-            (["iam:PassRole", "lambda:CreateFunction", "lambda:InvokeFunction"], "Can create and invoke Lambda with elevated role"),
-            (["iam:CreateAccessKey"], "Can create access keys for escalation"),
-            (["iam:AttachUserPolicy", "iam:AttachRolePolicy"], "Can attach admin policies"),
+        roles = [
+            r
+            for r in details["RoleDetailList"]
+            if not r.get("Path", "").startswith("/aws-service-role/")
         ]
-        
-        # Already checked individual escalation actions in policy analysis
-        # Additional graph-based analysis would go here with Neo4j integration
+        for role in roles:
+            trust = _statements(role.get("AssumeRolePolicyDocument"))
+            principals.append(
+                Principal(
+                    role["Arn"],
+                    role["RoleName"],
+                    "role",
+                    collect(role, "RolePolicyList", f"role {role['RoleName']}"),
+                    self._boundary(role, managed),
+                    trust,
+                    managed_policies=_customer_managed(role),
+                )
+            )
+            self._check_trust(role, trust, account_id)
+            if self.check_unused:
+                self._check_unused_role(role)
 
-    def _matches_pattern(self, items: list, pattern: str) -> bool:
-        """Check if any item matches the pattern."""
-        for item in items:
-            if item == pattern or item == "*":
-                return True
-        return False
+        for key, (name, statements) in policies.items():
+            self._check_policy(key, name, statements, attached_to[key])
 
-    def _action_matches(self, action: str, target: str) -> bool:
-        """Check if an action matches a target (with wildcard support)."""
-        if action == "*" or action == target:
-            return True
-        
-        # Handle wildcards like iam:* or iam:Create*
-        if action.endswith("*"):
-            prefix = action[:-1]
-            return target.startswith(prefix)
-        
-        return False
+        paths = 0
+        self.graph = IAMGraph(principals, account_id)
+        if self.check_escalation:
+            paths = self._report_paths(self.graph)
+        return {
+            "users_analyzed": len(details["UserDetailList"]),
+            "groups_analyzed": len(groups),
+            "roles_analyzed": len(roles),
+            "policies_analyzed": len(policies),
+            "administrators": len(self.graph.admins),
+            "escalation_paths": paths,
+        }
+
+    def _boundary(
+        self, entity: dict[str, Any], managed: dict[str, list[dict[str, Any]]]
+    ) -> Optional[list[dict[str, Any]]]:
+        arn = entity.get("PermissionsBoundary", {}).get("PermissionsBoundaryArn")
+        if not arn:
+            return None
+        if arn not in managed:
+            self.add_error("iam", "A permissions boundary could not be read and was ignored")
+            return None
+        return managed[arn]
+
+    def _add(
+        self,
+        rule_id: str,
+        severity: Severity,
+        title: str,
+        description: str,
+        resource: str,
+        kind: str,
+        arn: str,
+        suggestion: str,
+        **metadata: Any,
+    ) -> None:
+        self.add_finding(
+            Finding(
+                rule_id=rule_id,
+                severity=severity,
+                title=title,
+                description=description,
+                resource_id=resource,
+                resource_type=kind,
+                resource_arn=arn,
+                suggestion=suggestion,
+                metadata=metadata,
+            )
+        )
+        if severity in (Severity.CRITICAL, Severity.HIGH):
+            self._log.finding(severity.value, title, resource)
+
+    # -- policies ------------------------------------------------------------------
+
+    def _check_policy(
+        self, key: str, name: str, statements: list[dict[str, Any]], used_by: list[str]
+    ) -> None:
+        kind = "AWS::IAM::Policy"
+        users = f"Used by {', '.join(used_by[:5])}" + (
+            f" and {len(used_by) - 5} more" if len(used_by) > 5 else ""
+        )
+        risky: set[str] = set()
+        for statement in statements:
+            if statement.get("Effect") != "Allow":
+                continue
+            everywhere = "*" in as_list(statement.get("Resource"))
+            actions = [str(a) for a in as_list(statement.get("Action"))]
+            limited = bool(statement.get("Condition"))
+            if "NotAction" in statement or "NotResource" in statement:
+                self._add(
+                    "IAM-NOT-ACTION-USED",
+                    Severity.MEDIUM,
+                    "Policy Allows Everything Except a List",
+                    f"Policy {name} combines Allow with NotAction or NotResource. {users}",
+                    name,
+                    kind,
+                    key,
+                    "List the allowed actions and resources instead",
+                )
+            if everywhere and any(a in ("*", "*:*") for a in actions):
+                self._add(
+                    "IAM-ADMIN-POLICY",
+                    Severity.MEDIUM if limited else Severity.HIGH,
+                    "Policy Gives Full Administrator Access",
+                    f"Policy {name} allows all actions on all resources. {users}",
+                    name,
+                    kind,
+                    key,
+                    "Grant only the actions that are needed",
+                    used_by=used_by,
+                )
+                continue  # everything below is included in this
+            broad = [s for s in BROAD_SERVICES if f"{s}:*" in [a.lower() for a in actions]]
+            if everywhere and broad:
+                self._add(
+                    "IAM-OVERLY-PERMISSIVE",
+                    Severity.HIGH if "iam" in broad else Severity.MEDIUM,
+                    "Overly Permissive IAM Policy",
+                    f"Policy {name} allows every action of {', '.join(broad)} on all resources. "
+                    f"{users}",
+                    name,
+                    kind,
+                    key,
+                    "Grant only the actions and resources needed",
+                    services=broad,
+                    discriminator=",".join(broad),
+                )
+            if everywhere and not limited:
+                risky |= {
+                    e for e in ESCALATION_ACTIONS if any(action_matches(a, e) for a in actions)
+                }
+        if risky:
+            self._add(
+                "IAM-ESCALATION-RISK",
+                Severity.MEDIUM,
+                "Policy Allows Privilege Escalation Actions",
+                f"Policy {name} allows on all resources: {', '.join(sorted(risky))}. {users}",
+                name,
+                kind,
+                key,
+                "Limit these actions to named resources, or add conditions",
+                actions=sorted(risky),
+            )
+
+    # -- trust policies --------------------------------------------------------------
+
+    def _check_trust(
+        self, role: dict[str, Any], statements: list[dict[str, Any]], account_id: str
+    ) -> None:
+        name, arn, kind = role["RoleName"], role["Arn"], "AWS::IAM::Role"
+        for statement in statements:
+            if statement.get("Effect") != "Allow":
+                continue
+            principal = statement.get("Principal")
+            condition = statement.get("Condition")
+            mapping = principal if isinstance(principal, dict) else {"AWS": principal}
+            names = [str(p) for p in as_list(mapping.get("AWS"))]
+            if "*" in names:
+                self._add(
+                    "IAM-TRUST-WILDCARD",
+                    Severity.MEDIUM if condition else Severity.CRITICAL,
+                    "Role Trusts Every AWS Account",
+                    f"Any AWS principal can assume role {name}"
+                    + (" if the condition is met" if condition else ""),
+                    name,
+                    kind,
+                    arn,
+                    "Name the trusted accounts or roles in the trust policy",
+                )
+            accounts = {
+                p.split(":")[4] if p.startswith("arn:") and p.count(":") >= 5 else p for p in names
+            }
+            foreign = sorted(a for a in accounts if a.isdigit() and a != account_id)
+            if foreign and not condition:
+                self._add(
+                    "IAM-CROSS-ACCOUNT-NO-CONDITION",
+                    Severity.MEDIUM,
+                    "Cross-Account Trust Without Conditions",
+                    f"Role {name} trusts account {', '.join(foreign)} without a condition",
+                    name,
+                    kind,
+                    arn,
+                    "Require an ExternalId or an organization ID",
+                    external_accounts=foreign,
+                )
+            providers = [str(p) for p in as_list(mapping.get("Federated"))]
+            if any("token.actions.githubusercontent.com" in p for p in providers):
+                subjects = _condition_values(condition, "token.actions.githubusercontent.com:sub")
+                if not subjects or any(s in ("*", "repo:*") for s in subjects):
+                    self._add(
+                        "IAM-TRUST-GITHUB-OIDC",
+                        Severity.CRITICAL,
+                        "Role Trusts Every GitHub Repository",
+                        f"Role {name} trusts GitHub Actions without limiting the repository",
+                        name,
+                        kind,
+                        arn,
+                        "Add a condition on the sub claim, such as repo:ORG/REPO:*",
+                    )
+
+    def _check_unused_role(self, role: dict[str, Any]) -> None:
+        last = role.get("RoleLastUsed", {}).get("LastUsedDate")
+        days = (datetime.now(timezone.utc) - (last or role["CreateDate"])).days
+        if days > UNUSED_DAYS:
+            name = role["RoleName"]
+            self._add(
+                "IAM-UNUSED-ROLE",
+                Severity.LOW,
+                "IAM Role Not Used",
+                f"Role {name} "
+                + (
+                    f"was last used {days} days ago"
+                    if last
+                    else f"was created {days} days ago and has no recorded use"
+                ),
+                name,
+                "AWS::IAM::Role",
+                role["Arn"],
+                "Delete the role if nobody needs it",
+                idle_days=days,
+            )
+
+    # -- escalation --------------------------------------------------------------------
+
+    def _report_paths(self, graph: IAMGraph) -> int:
+        paths = graph.find_paths()
+        for path in paths:
+            start = graph.principals[path[0].source]
+            conditional = any(e.conditional for e in path)
+            steps = [start.name]
+            for edge in path:
+                target = (
+                    "administrator access"
+                    if edge.target == ADMIN
+                    else graph.principals[edge.target].name
+                )
+                steps.append(f"{target} ({edge.method})")
+            self._add(
+                "IAM-ESCALATION-PATH",
+                Severity.HIGH if conditional else Severity.CRITICAL,
+                "Privilege Escalation Path to Administrator",
+                " -> ".join(steps)
+                + (
+                    ". One step depends on a condition that was not evaluated"
+                    if conditional
+                    else ""
+                ),
+                start.name,
+                f"AWS::IAM::{start.kind.title()}",
+                start.arn,
+                "Remove or restrict the permission used in the first step",
+                path=[{"from": e.source, "to": e.target, "method": e.method} for e in path],
+            )
+        return len(paths)
+
+
+def _statements(document: Any) -> list[dict[str, Any]]:
+    if not isinstance(document, dict):
+        return []
+    return [s for s in as_list(document.get("Statement")) if isinstance(s, dict)]
+
+
+def _customer_managed(entity: dict[str, Any]) -> list[str]:
+    arns = [p["PolicyArn"] for p in entity.get("AttachedManagedPolicies", [])]
+    return [a for a in arns if not a.startswith("arn:aws:iam::aws:")]
+
+
+def _condition_values(condition: Any, key: str) -> list[str]:
+    if not isinstance(condition, dict):
+        return []
+    return [
+        str(value)
+        for block in condition.values()
+        if isinstance(block, dict)
+        for name, values in block.items()
+        if name.lower() == key
+        for value in as_list(values)
+    ]

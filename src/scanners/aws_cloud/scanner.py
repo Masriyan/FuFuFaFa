@@ -1,854 +1,983 @@
 """
-AWS Cloud misconfiguration scanner for FuFuFaFa.
+AWS misconfiguration scanner.
 
-Scans AWS accounts for security misconfigurations across multiple services
-including S3, EC2, IAM, RDS, Lambda, VPC, and more.
-
-Features:
-- Parallel region scanning with asyncio
-- LRU caching for repeated API calls
-- Progress tracking with Rich
-- Comprehensive security checks
+Each check runs in a worker thread, because boto3 blocks. A check that fails, for
+example because a permission is missing, is recorded as an error. The result is then
+"partial": a check that could not run is never shown as clean.
 """
 
 import asyncio
-from datetime import datetime, timedelta
-from functools import lru_cache
-from typing import Any, Callable, Optional
+import json
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
+
+from botocore.exceptions import BotoCoreError, ClientError
 
 from src.config import get_settings
-from src.core.exceptions import AWSError, CloudScanError
-from src.core.logger import ScanLogger, get_logger
+from src.core.exceptions import CloudScanError, ConfigurationError, FuFuFaFaError
+from src.core.logger import ScanLogger
 from src.scanners.base import BaseScanner, Finding, Severity
+from src.scanners.secrets.detector import SecretDetector
 from src.utils.aws_boto_helper import AWSClient
 from src.utils.progress import ScanProgress
 
-logger = get_logger(__name__)
+Check = Callable[[str], None]
 
-# Cache TTL in seconds
-CACHE_TTL = 300  # 5 minutes
+ADMIN_PORTS = {22: "SSH", 3389: "RDP"}
+SENSITIVE_PORTS = {
+    **ADMIN_PORTS,
+    23: "Telnet",
+    445: "SMB",
+    1433: "SQL Server",
+    1521: "Oracle",
+    2375: "Docker API",
+    3306: "MySQL",
+    5432: "PostgreSQL",
+    5601: "Kibana",
+    5984: "CouchDB",
+    6379: "Redis",
+    6443: "Kubernetes API",
+    9200: "Elasticsearch",
+    11211: "Memcached",
+    27017: "MongoDB",
+}
+
+# https://docs.aws.amazon.com/lambda/latest/dg/runtime-support-policy.md (checked 2026-12-18)
+DEPRECATED_RUNTIMES = {
+    "dotnet5.0",
+    "dotnet6",
+    "dotnet7",
+    "dotnet8",
+    "dotnet9",
+    "dotnetcore1.0",
+    "dotnetcore2.0",
+    "dotnetcore2.1",
+    "dotnetcore3.1",
+    "go1.x",
+    "java8",
+    "nodejs",
+    "nodejs4.3",
+    "nodejs4.3-edge",
+    "nodejs6.10",
+    "nodejs8.10",
+    "nodejs10.x",
+    "nodejs12.x",
+    "nodejs14.x",
+    "nodejs16.x",
+    "nodejs18.x",
+    "nodejs20.x",
+    "provided",
+    "provided.al2",
+    "python2.7",
+    "python3.6",
+    "python3.7",
+    "python3.8",
+    "python3.9",
+    "python3.10",
+    "ruby2.5",
+    "ruby2.7",
+    "ruby3.2",
+}
+
+PUBLIC_GROUPS = (
+    "http://acs.amazonaws.com/groups/global/AllUsers",
+    "http://acs.amazonaws.com/groups/global/AuthenticatedUsers",
+)
+
+
+def error_code(error: Exception) -> str:
+    """Short reason for an AWS error, without resource names."""
+    if isinstance(error, ClientError):
+        return str(error.response.get("Error", {}).get("Code", "ClientError"))
+    return type(error).__name__
+
+
+def as_list(value: Any) -> list[Any]:
+    """Policy fields hold one value or a list."""
+    return value if isinstance(value, list) else [] if value is None else [value]
+
+
+def is_public_principal(principal: Any) -> bool:
+    """True for Principal "*" in any of its spellings."""
+    return principal == "*" or (
+        isinstance(principal, dict) and "*" in as_list(principal.get("AWS"))
+    )
 
 
 class AWSCloudScanner(BaseScanner):
-    """
-    AWS Cloud misconfiguration scanner.
-    
-    Scans AWS resources for security issues including:
-    - S3: Public buckets, encryption, versioning, logging
-    - EC2: Security groups, EBS encryption, public AMIs
-    - IAM: MFA, access keys, password policies
-    - RDS: Public access, encryption, backup retention
-    - Lambda: DLQ, timeout, runtime versions
-    - VPC: Flow logs, default security groups
-    """
-    
+    """Scans AWS resources for security misconfigurations."""
+
     scanner_type = "aws_cloud"
-    
-    # Available service scanners
-    AVAILABLE_SERVICES = ["s3", "ec2", "iam", "rds", "lambda", "vpc", "cloudtrail"]
-    
+
+    GLOBAL_SERVICES = ["s3", "iam", "cloudtrail"]
+    REGIONAL_SERVICES = ["ec2", "rds", "lambda", "vpc", "kms", "guardduty"]
+    AVAILABLE_SERVICES = [*GLOBAL_SERVICES, *REGIONAL_SERVICES]
+
     def __init__(
         self,
         profile: Optional[str] = None,
         regions: Optional[list[str]] = None,
         services: Optional[list[str]] = None,
-        debug: bool = False,
-        parallel: bool = True,
-        max_concurrent_regions: int = 5,
+        max_workers: Optional[int] = None,
         show_progress: bool = True,
-        use_cache: bool = True,
+        aws: Optional[AWSClient] = None,
     ):
         """
         Initialize the AWS Cloud scanner.
-        
+
         Args:
             profile: AWS profile name
-            regions: List of regions to scan (None = all regions)
-            services: List of services to scan (None = all services)
-            debug: Enable debug mode
-            parallel: Enable parallel region scanning (default: True)
-            max_concurrent_regions: Maximum concurrent region scans
-            show_progress: Show progress bar during scanning
-            use_cache: Cache API responses to reduce calls
+            regions: Regions to scan (None = all enabled regions)
+            services: Services to scan (None = all)
+            max_workers: Parallel checks (default: FUFUFAFA_MAX_CONCURRENT_SCANS)
+            show_progress: Show a progress bar
+            aws: Client to use instead of a new one
         """
         super().__init__()
-        
-        settings = get_settings()
-        
+        unknown = sorted(set(services or []) - set(self.AVAILABLE_SERVICES))
+        if unknown:
+            raise ConfigurationError(
+                f"Unknown service: {', '.join(unknown)}. "
+                f"Available: {', '.join(self.AVAILABLE_SERVICES)}"
+            )
         self.profile = profile
         self.regions = regions
-        self.services = services or self.AVAILABLE_SERVICES
-        self.debug = debug or settings.debug
-        
-        # Parallel scanning settings
-        self.parallel = parallel
-        self.max_concurrent_regions = max_concurrent_regions
+        self.services = list(dict.fromkeys(services or self.AVAILABLE_SERVICES))
+        self.max_workers = max_workers or get_settings().max_concurrent_scans
         self.show_progress = show_progress
-        self.use_cache = use_cache
-        self._progress: Optional[ScanProgress] = None
-        self._lock = asyncio.Lock()
-        
-        # Cache for API responses
-        self._cache: dict[str, tuple[Any, datetime]] = {}
-        
-        self._aws_client: Optional[AWSClient] = None
-        self._scan_logger: Optional[ScanLogger] = None
-        self._stats = {
-            "regions_scanned": 0,
-            "resources_scanned": 0,
-            "services_scanned": 0,
-            "cache_hits": 0,
-            "api_calls": 0,
-        }
+        self._aws = aws
+        self._account_id = ""
+        self._resources = 0
+        self._log = ScanLogger("cloud", "")
 
     @property
     def aws(self) -> AWSClient:
-        """Get AWS client."""
-        if self._aws_client is None:
-            self._aws_client = AWSClient(profile=self.profile)
-        return self._aws_client
+        """AWS client, created on first use."""
+        if self._aws is None:
+            self._aws = AWSClient(profile=self.profile)
+        return self._aws
 
-    def _get_cached(self, key: str, fetcher: Callable[[], Any]) -> Any:
-        """
-        Get cached value or fetch and cache.
-        
-        Args:
-            key: Cache key
-            fetcher: Function to fetch value if not cached
-            
-        Returns:
-            Cached or fetched value
-        """
-        if self.use_cache and key in self._cache:
-            value, cached_at = self._cache[key]
-            if (datetime.utcnow() - cached_at).seconds < CACHE_TTL:
-                self._stats["cache_hits"] += 1
-                return value
-        
-        self._stats["api_calls"] += 1
-        value = fetcher()
-        
-        if self.use_cache:
-            self._cache[key] = (value, datetime.utcnow())
-        
-        return value
-
-    def clear_cache(self) -> None:
-        """Clear the API response cache."""
-        self._cache.clear()
-
-    async def scan(self) -> dict[str, Any]:
-        """
-        Scan AWS account for misconfigurations.
-        
-        Uses parallel region scanning for improved performance.
-        
-        Returns:
-            Dictionary containing scan results
-        """
-        started_at = datetime.utcnow()
+    async def scan(self, target: str = "") -> dict[str, Any]:
+        """Scan the account behind the configured credentials. ``target`` is not used."""
+        started_at = datetime.now(timezone.utc)
         self.clear_findings()
-        self.clear_cache()
-        
-        target = f"AWS Account (Profile: {self.profile or 'default'})"
-        self._scan_logger = ScanLogger("cloud", target)
-        self._scan_logger.start()
-        
+        self._resources = 0
+        self._log = ScanLogger("cloud", f"AWS account (profile: {self.profile or 'default'})")
+        self._log.start()
         try:
-            # Get account ID
-            account_id = self.aws.get_account_id()
-            self._debug_log(f"Scanning AWS account: {account_id}")
-            
-            # Determine regions to scan
-            scan_regions = self.regions or self._get_enabled_regions()
-            self._debug_log(f"Regions to scan: {scan_regions}")
-            
-            # Setup progress tracking
-            if self.show_progress:
-                self._progress = ScanProgress(description="AWS Cloud Scan")
-                self._progress.__enter__()
-                self._progress.add_task("services", total=len(self.services), description="Scanning services")
-            
-            try:
-                # Run service-specific scans
-                for service in self.services:
-                    async with self._lock:
-                        self._stats["services_scanned"] += 1
-                    
-                    if service == "s3":
-                        await self._scan_s3()
-                    elif service == "ec2":
-                        await self._scan_ec2_parallel(scan_regions)
-                    elif service == "iam":
-                        await self._scan_iam()
-                    elif service == "rds":
-                        await self._scan_rds_parallel(scan_regions)
-                    elif service == "lambda":
-                        await self._scan_lambda_parallel(scan_regions)
-                    elif service == "vpc":
-                        await self._scan_vpc_parallel(scan_regions)
-                    elif service == "cloudtrail":
-                        await self._scan_cloudtrail(scan_regions)
-                    
-                    if self._progress:
-                        self._progress.update("services", advance=1)
-                        
-            finally:
-                if self._progress:
-                    self._progress.__exit__(None, None, None)
-                    if self.show_progress:
-                        self._progress.print_summary()
-                    self._progress = None
-            
-            # Create result
-            result = self.create_result(
-                target=target,
-                started_at=started_at,
-                metadata={
-                    "account_id": account_id,
-                    "regions": scan_regions,
-                    "services": self.services,
-                    **self._stats,
-                },
+            self._account_id = await asyncio.to_thread(self.aws.get_account_id)
+            regional = [s for s in self.services if s in self.REGIONAL_SERVICES]
+            regions = self.regions or (
+                await asyncio.to_thread(self.aws.get_enabled_regions) if regional else []
             )
-            
-            self._scan_logger.end(len(self._findings))
-            return result.to_dict()
-            
-        except AWSError:
+            await self._run_all(regions)
+        except FuFuFaFaError:
             raise
         except Exception as e:
-            self._scan_logger.error(f"Scan failed: {e}", e)
-            raise CloudScanError(f"AWS Cloud scan failed: {e}")
+            raise CloudScanError(f"AWS Cloud scan failed: {type(e).__name__}: {e}") from e
 
-    def _debug_log(self, message: str) -> None:
-        """Log debug message if debug mode enabled."""
-        if self.debug:
-            logger.debug(f"[AWS SCAN] {message}")
+        result = self.create_result(
+            target=f"AWS account {self._account_id}",
+            started_at=started_at,
+            metadata={
+                "account_id": self._account_id,
+                "regions": regions,
+                "services": self.services,
+                "resources_scanned": self._resources,
+            },
+        )
+        self._log.end(result.total_findings, len(result.errors))
+        return result.to_dict()
 
-    def _get_enabled_regions(self) -> list[str]:
-        """Get list of enabled regions."""
-        return self._get_cached(
-            "enabled_regions",
-            lambda: self.aws.get_available_regions("ec2")
+    async def _run_all(self, regions: list[str]) -> None:
+        checks: dict[str, list[Check]] = {
+            "s3": [self._check_s3],
+            "iam": [self._check_account, self._check_password_policy, self._check_users],
+            "cloudtrail": [self._check_cloudtrail],
+            "ec2": [
+                self._check_security_groups,
+                self._check_ebs,
+                self._check_instances,
+                self._check_public_images,
+            ],
+            "rds": [self._check_rds],
+            "lambda": [self._check_lambda],
+            "vpc": [self._check_vpc],
+            "kms": [self._check_kms],
+            "guardduty": [self._check_guardduty],
+        }
+        home = (regions or [self.aws.region])[0]
+        jobs = [
+            (service, region, check)
+            for service in self.services
+            for check in checks[service]
+            for region in ([home] if service in self.GLOBAL_SERVICES else regions)
+        ]
+        semaphore = asyncio.Semaphore(self.max_workers)
+
+        with ScanProgress(self.show_progress) as progress:
+            progress.add_task("checks", len(jobs), "Running AWS checks")
+
+            async def run(service: str, region: str, check: Check) -> None:
+                async with semaphore:
+                    await asyncio.to_thread(self._guard, service, check, region)
+                progress.update("checks")
+
+            await asyncio.gather(*(run(*job) for job in jobs))
+
+    def _guard(self, component: str, check: Callable[..., None], *args: Any) -> None:
+        """Run one check. A failure is recorded and never stops the other checks."""
+        name = getattr(check, "__name__", "check").lstrip("_")
+        try:
+            check(*args)
+        except (ClientError, BotoCoreError, FuFuFaFaError) as e:
+            self.add_error(component, f"{name}: {error_code(e)}")
+        except Exception as e:  # unexpected response shape: a bug here must be visible too
+            self.add_error(component, f"{name}: unexpected {type(e).__name__}: {e}")
+
+    def _report(
+        self,
+        rule_id: str,
+        severity: Severity,
+        title: str,
+        description: str,
+        resource: str,
+        resource_type: str,
+        suggestion: str,
+        arn: Optional[str] = None,
+        **metadata: Any,
+    ) -> None:
+        self.add_finding(
+            Finding(
+                rule_id=rule_id,
+                severity=severity,
+                title=title,
+                description=description,
+                resource_id=resource,
+                resource_type=resource_type,
+                resource_arn=arn,
+                suggestion=suggestion,
+                metadata=metadata,
+            )
+        )
+        if severity in (Severity.CRITICAL, Severity.HIGH):
+            self._log.finding(severity.value, title, resource)
+
+    def _count(self, number: int = 1) -> None:
+        with self._mutex:
+            self._resources += number
+
+    # -- S3 ----------------------------------------------------------------------
+
+    def _check_s3(self, region: str) -> None:
+        s3 = self.aws.get_client("s3")
+        account = {}
+        try:
+            account = self.aws.get_client("s3control").get_public_access_block(
+                AccountId=self._account_id
+            )["PublicAccessBlockConfiguration"]
+        except ClientError as e:
+            if error_code(e) != "NoSuchPublicAccessBlockConfiguration":
+                self.add_error("s3", f"account public access block: {error_code(e)}")
+        for bucket in s3.list_buckets().get("Buckets", []):
+            self._count()
+            name = bucket["Name"]
+            self._guard("s3", self._check_bucket_access, s3, name, account)
+            self._guard("s3", self._check_bucket_settings, s3, name)
+
+    def _check_bucket_access(self, s3: Any, name: str, account: dict[str, bool]) -> None:
+        arn = f"arn:aws:s3:::{name}"
+        kind = "AWS::S3::Bucket"
+        try:
+            own = s3.get_public_access_block(Bucket=name)["PublicAccessBlockConfiguration"]
+        except ClientError as e:
+            if error_code(e) != "NoSuchPublicAccessBlockConfiguration":
+                raise
+            own = None
+        flags = (
+            "BlockPublicAcls",
+            "IgnorePublicAcls",
+            "BlockPublicPolicy",
+            "RestrictPublicBuckets",
+        )
+        # The stricter of the account and the bucket setting applies.
+        active = {f: bool(account.get(f) or (own or {}).get(f)) for f in flags}
+        missing = [f for f in flags if not active[f]]
+        if missing:
+            self._report(
+                "S3-PUBLIC-ACCESS-BLOCK" if own else "S3-NO-PUBLIC-ACCESS-BLOCK",
+                Severity.HIGH,
+                "S3 Public Access Block Not Fully Enabled",
+                f"Bucket {name} is not protected by: {', '.join(missing)}",
+                name,
+                kind,
+                "Enable all four public access block settings on the bucket or the account",
+                arn,
+            )
+
+        statements = self._bucket_policy(s3, name)
+        if not active["RestrictPublicBuckets"] and statements:
+            if s3.get_bucket_policy_status(Bucket=name)["PolicyStatus"].get("IsPublic"):
+                self._report(
+                    "S3-PUBLIC-POLICY",
+                    Severity.CRITICAL,
+                    "S3 Bucket Policy Is Public",
+                    f"The policy of bucket {name} gives access to everyone",
+                    name,
+                    kind,
+                    "Remove the public statement or limit it with conditions",
+                    arn,
+                )
+        if not active["IgnorePublicAcls"]:
+            grants = s3.get_bucket_acl(Bucket=name).get("Grants", [])
+            public = sorted(
+                {
+                    g["Permission"]
+                    for g in grants
+                    if g.get("Grantee", {}).get("URI") in PUBLIC_GROUPS
+                }
+            )
+            if public:
+                self._report(
+                    "S3-PUBLIC-ACL",
+                    Severity.CRITICAL,
+                    "S3 Bucket ACL Is Public",
+                    f"The ACL of bucket {name} grants {', '.join(public)} to everyone",
+                    name,
+                    kind,
+                    "Set the bucket to 'Bucket owner enforced' to disable ACLs",
+                    arn,
+                )
+        if not any(
+            s.get("Effect") == "Deny"
+            and str(s.get("Condition", {}).get("Bool", {}).get("aws:SecureTransport")).lower()
+            in ("false", "['false']")
+            for s in statements
+        ):
+            self._report(
+                "S3-NO-TLS-POLICY",
+                Severity.LOW,
+                "S3 Bucket Accepts Unencrypted Requests",
+                f"Bucket {name} has no policy that denies plain HTTP",
+                name,
+                kind,
+                "Add a Deny statement for requests where aws:SecureTransport is false",
+                arn,
+            )
+
+    @staticmethod
+    def _bucket_policy(s3: Any, name: str) -> list[dict[str, Any]]:
+        try:
+            policy = json.loads(s3.get_bucket_policy(Bucket=name)["Policy"])
+        except ClientError as e:
+            if error_code(e) == "NoSuchBucketPolicy":
+                return []
+            raise
+        return as_list(policy.get("Statement"))
+
+    def _check_bucket_settings(self, s3: Any, name: str) -> None:
+        arn = f"arn:aws:s3:::{name}"
+        kind = "AWS::S3::Bucket"
+        try:
+            s3.get_bucket_encryption(Bucket=name)
+        except ClientError as e:
+            if error_code(e) != "ServerSideEncryptionConfigurationNotFoundError":
+                raise
+            self._report(
+                "S3-NO-ENCRYPTION",
+                Severity.MEDIUM,
+                "S3 Bucket Without Default Encryption",
+                f"Bucket {name} has no default encryption",
+                name,
+                kind,
+                "Enable default encryption using SSE-S3 or SSE-KMS",
+                arn,
+            )
+        if s3.get_bucket_versioning(Bucket=name).get("Status") != "Enabled":
+            self._report(
+                "S3-NO-VERSIONING",
+                Severity.LOW,
+                "S3 Bucket Versioning Not Enabled",
+                f"Bucket {name} does not keep old object versions",
+                name,
+                kind,
+                "Enable versioning to recover from deletion and ransomware",
+                arn,
+            )
+        if not s3.get_bucket_logging(Bucket=name).get("LoggingEnabled"):
+            self._report(
+                "S3-NO-LOGGING",
+                Severity.LOW,
+                "S3 Bucket Access Logging Not Enabled",
+                f"Bucket {name} has no server access logging",
+                name,
+                kind,
+                "Enable access logging or CloudTrail data events",
+                arn,
+            )
+
+    # -- EC2 ---------------------------------------------------------------------
+
+    def _check_security_groups(self, region: str) -> None:
+        ec2 = self.aws.get_client("ec2", region)
+        for group in self.aws.paginate(ec2, "describe_security_groups", "SecurityGroups"):
+            self._count()
+            group_id, name = group["GroupId"], group.get("GroupName", "")
+            if name == "default" and (
+                group.get("IpPermissions") or group.get("IpPermissionsEgress")
+            ):
+                self._report(
+                    "EC2-DEFAULT-SG-RULES",
+                    Severity.LOW,
+                    "Default Security Group Allows Traffic",
+                    f"Default security group {group_id} in {region} has rules",
+                    group_id,
+                    "AWS::EC2::SecurityGroup",
+                    "Remove all rules from default security groups",
+                    region=region,
+                )
+            for rule in group.get("IpPermissions", []):
+                ranges = {r.get("CidrIp") for r in rule.get("IpRanges", [])}
+                ranges |= {r.get("CidrIpv6") for r in rule.get("Ipv6Ranges", [])}
+                for source in sorted(ranges & {"0.0.0.0/0", "::/0"}):
+                    self._report_open_rule(group_id, name, rule, source, region)
+
+    def _report_open_rule(
+        self, group_id: str, name: str, rule: dict[str, Any], source: str, region: str
+    ) -> None:
+        protocol = str(rule.get("IpProtocol", "-1"))
+        if protocol in ("icmp", "icmpv6", "1", "58"):
+            return
+        everything = protocol == "-1"
+        low = 0 if everything else int(rule.get("FromPort", 0))
+        high = 65535 if everything else int(rule.get("ToPort", 65535))
+        shown = (
+            "all traffic"
+            if everything
+            else f"{protocol} {low}-{high}" if low != high else f"{protocol} {low}"
+        )
+        exposed = [label for port, label in SENSITIVE_PORTS.items() if low <= port <= high]
+        admin = any(low <= port <= high for port in ADMIN_PORTS) and protocol in ("-1", "tcp", "6")
+        if admin:
+            rule_id, severity = "EC2-SG-OPEN-SENSITIVE-PORT", Severity.CRITICAL
+        elif exposed:
+            rule_id, severity = "EC2-SG-OPEN-DATA-PORT", Severity.HIGH
+        elif low == high and low in (80, 443):
+            rule_id, severity = "EC2-SG-OPEN-WEB", Severity.INFO
+        else:
+            rule_id, severity = "EC2-SG-OPEN-TO-WORLD", Severity.MEDIUM
+        if source == "::/0" and admin:
+            rule_id += "-IPV6"
+        detail = f" This includes {', '.join(exposed[:6])}." if exposed else ""
+        self._report(
+            rule_id,
+            severity,
+            "Security Group Open to the Internet",
+            f"Security group {name} ({group_id}) in {region} allows {shown} from {source}.{detail}",
+            group_id,
+            "AWS::EC2::SecurityGroup",
+            "Limit the source to known addresses, or use Session Manager for administration",
+            region=region,
+            port=shown,
+            source=source,
+            discriminator=f"{shown}|{source}",
         )
 
-    # =========================================================================
-    # PARALLEL REGION SCANNING HELPERS
-    # =========================================================================
-    
-    async def _scan_regions_parallel(
-        self,
-        regions: list[str],
-        scanner: Callable[[str], Any],
-        service_name: str,
-    ) -> None:
-        """
-        Scan multiple regions in parallel.
-        
-        Args:
-            regions: List of regions to scan
-            scanner: Coroutine function to scan a single region
-            service_name: Name of service being scanned
-        """
-        if not self.parallel or len(regions) <= 1:
-            # Sequential fallback
-            for region in regions:
-                await scanner(region)
-                async with self._lock:
-                    self._stats["regions_scanned"] += 1
-            return
-        
-        # Parallel scanning with semaphore for rate limiting
-        semaphore = asyncio.Semaphore(self.max_concurrent_regions)
-        
-        async def scan_with_semaphore(region: str):
-            async with semaphore:
-                try:
-                    await scanner(region)
-                    async with self._lock:
-                        self._stats["regions_scanned"] += 1
-                except Exception as e:
-                    self._debug_log(f"Error scanning {service_name} in {region}: {e}")
-        
-        tasks = [scan_with_semaphore(region) for region in regions]
-        await asyncio.gather(*tasks, return_exceptions=True)
+    def _check_ebs(self, region: str) -> None:
+        ec2 = self.aws.get_client("ec2", region)
+        if not ec2.get_ebs_encryption_by_default()["EbsEncryptionByDefault"]:
+            self._report(
+                "EC2-EBS-DEFAULT-ENCRYPTION",
+                Severity.LOW,
+                "EBS Default Encryption Is Off",
+                f"New EBS volumes in {region} are not encrypted by default",
+                region,
+                "AWS::EC2::Region",
+                "Turn on EBS encryption by default in this region",
+                region=region,
+            )
+        for volume in self.aws.paginate(ec2, "describe_volumes", "Volumes"):
+            self._count()
+            if not volume.get("Encrypted"):
+                self._report(
+                    "EC2-EBS-NOT-ENCRYPTED",
+                    Severity.MEDIUM,
+                    "EBS Volume Not Encrypted",
+                    f"EBS volume {volume['VolumeId']} in {region} is not encrypted",
+                    volume["VolumeId"],
+                    "AWS::EC2::Volume",
+                    "Copy the snapshot with encryption and replace the volume",
+                    region=region,
+                )
 
-    async def _scan_ec2_parallel(self, regions: list[str]) -> None:
-        """Scan EC2 resources across regions in parallel."""
-        self._debug_log("Scanning EC2 resources (parallel)...")
-        await self._scan_regions_parallel(regions, self._scan_ec2_region, "EC2")
+    def _check_instances(self, region: str) -> None:
+        ec2 = self.aws.get_client("ec2", region)
+        for reservation in self.aws.paginate(ec2, "describe_instances", "Reservations"):
+            for instance in reservation.get("Instances", []):
+                if instance.get("State", {}).get("Name") == "terminated":
+                    continue
+                self._count()
+                options = instance.get("MetadataOptions", {})
+                if options.get("HttpEndpoint") == "disabled":
+                    continue
+                if options.get("HttpTokens") != "required":
+                    self._report(
+                        "EC2-IMDSV1-ENABLED",
+                        Severity.MEDIUM,
+                        "EC2 Instance Allows IMDSv1",
+                        f"Instance {instance['InstanceId']} in {region} accepts metadata requests "
+                        "without a token, which helps attackers turn SSRF into credentials",
+                        instance["InstanceId"],
+                        "AWS::EC2::Instance",
+                        "Set HttpTokens to required (IMDSv2)",
+                        region=region,
+                    )
 
-    async def _scan_rds_parallel(self, regions: list[str]) -> None:
-        """Scan RDS instances across regions in parallel."""
-        self._debug_log("Scanning RDS instances (parallel)...")
-        await self._scan_regions_parallel(regions, self._scan_rds_region, "RDS")
+    def _check_public_images(self, region: str) -> None:
+        ec2 = self.aws.get_client("ec2", region)
+        for image in ec2.describe_images(Owners=["self"])["Images"]:
+            self._count()
+            if image.get("Public"):
+                self._report(
+                    "EC2-PUBLIC-AMI",
+                    Severity.HIGH,
+                    "AMI Is Public",
+                    f"AMI {image['ImageId']} in {region} can be started by any AWS account",
+                    image["ImageId"],
+                    "AWS::EC2::Image",
+                    "Make the AMI private",
+                    region=region,
+                )
+        public = self.aws.paginate(
+            ec2,
+            "describe_snapshots",
+            "Snapshots",
+            OwnerIds=[self._account_id],
+            RestorableByUserIds=["all"],
+        )
+        for snapshot in public:
+            self._report(
+                "EC2-PUBLIC-SNAPSHOT",
+                Severity.CRITICAL,
+                "EBS Snapshot Is Public",
+                f"Snapshot {snapshot['SnapshotId']} in {region} can be copied by any AWS account",
+                snapshot["SnapshotId"],
+                "AWS::EC2::Snapshot",
+                "Make the snapshot private",
+                region=region,
+            )
 
-    async def _scan_lambda_parallel(self, regions: list[str]) -> None:
-        """Scan Lambda functions across regions in parallel."""
-        self._debug_log("Scanning Lambda functions (parallel)...")
-        await self._scan_regions_parallel(regions, self._scan_lambda_region, "Lambda")
+    # -- IAM ---------------------------------------------------------------------
 
-    async def _scan_vpc_parallel(self, regions: list[str]) -> None:
-        """Scan VPCs across regions in parallel."""
-        self._debug_log("Scanning VPCs (parallel)...")
-        await self._scan_regions_parallel(regions, self._scan_vpc_region, "VPC")
+    def _check_account(self, region: str) -> None:
+        summary = self.aws.get_client("iam").get_account_summary()["SummaryMap"]
+        root = f"arn:aws:iam::{self._account_id}:root"
+        if summary.get("AccountAccessKeysPresent"):
+            self._report(
+                "IAM-ROOT-ACCESS-KEY",
+                Severity.CRITICAL,
+                "Root User Has Access Keys",
+                "The root user has active access keys",
+                "root",
+                "AWS::IAM::User",
+                "Delete the root access keys and use IAM roles",
+                root,
+            )
+        if not summary.get("AccountMFAEnabled"):
+            self._report(
+                "IAM-ROOT-NO-MFA",
+                Severity.CRITICAL,
+                "Root User Without MFA",
+                "Multi-factor authentication is not enabled for the root user",
+                "root",
+                "AWS::IAM::User",
+                "Enable MFA for the root user, preferably a hardware key",
+                root,
+            )
 
-    # =========================================================================
-    # S3 SCANNING
-    # =========================================================================
-    
-    async def _scan_s3(self) -> None:
-        """Scan S3 buckets for misconfigurations."""
-        self._debug_log("Scanning S3 buckets...")
-        
-        s3 = self.aws.get_client("s3")
-        
-        try:
-            buckets = s3.list_buckets().get("Buckets", [])
-        except Exception as e:
-            self._scan_logger.warning(f"Failed to list S3 buckets: {e}")
-            return
-        
-        for bucket in buckets:
-            bucket_name = bucket["Name"]
-            self._stats["resources_scanned"] += 1
-            
-            # Check public access
-            await self._check_s3_public_access(s3, bucket_name)
-            
-            # Check encryption
-            await self._check_s3_encryption(s3, bucket_name)
-            
-            # Check versioning
-            await self._check_s3_versioning(s3, bucket_name)
-            
-            # Check logging
-            await self._check_s3_logging(s3, bucket_name)
-
-    async def _check_s3_public_access(self, s3, bucket_name: str) -> None:
-        """Check if S3 bucket has public access."""
-        try:
-            # Check public access block
-            try:
-                pab = s3.get_public_access_block(Bucket=bucket_name)
-                config = pab.get("PublicAccessBlockConfiguration", {})
-                
-                if not all([
-                    config.get("BlockPublicAcls", False),
-                    config.get("IgnorePublicAcls", False),
-                    config.get("BlockPublicPolicy", False),
-                    config.get("RestrictPublicBuckets", False),
-                ]):
-                    self.add_finding(Finding(
-                        rule_id="S3-PUBLIC-ACCESS-BLOCK",
-                        severity=Severity.HIGH,
-                        title="S3 Bucket Public Access Block Not Fully Enabled",
-                        description=f"Bucket {bucket_name} does not have all public access block settings enabled",
-                        resource_id=bucket_name,
-                        resource_type="AWS::S3::Bucket",
-                        resource_arn=f"arn:aws:s3:::{bucket_name}",
-                        suggestion="Enable all public access block settings to prevent unintended public access",
-                    ))
-                    self._scan_logger.finding("high", "S3 Public Access Block", bucket_name)
-                    
-            except s3.exceptions.NoSuchPublicAccessBlockConfiguration:
-                self.add_finding(Finding(
-                    rule_id="S3-NO-PUBLIC-ACCESS-BLOCK",
-                    severity=Severity.HIGH,
-                    title="S3 Bucket Missing Public Access Block",
-                    description=f"Bucket {bucket_name} has no public access block configuration",
-                    resource_id=bucket_name,
-                    resource_type="AWS::S3::Bucket",
-                    resource_arn=f"arn:aws:s3:::{bucket_name}",
-                    suggestion="Configure public access block to prevent public access",
-                ))
-                self._scan_logger.finding("high", "Missing Public Access Block", bucket_name)
-                
-        except Exception as e:
-            self._debug_log(f"Error checking public access for {bucket_name}: {e}")
-
-    async def _check_s3_encryption(self, s3, bucket_name: str) -> None:
-        """Check if S3 bucket has encryption enabled."""
-        try:
-            s3.get_bucket_encryption(Bucket=bucket_name)
-        except s3.exceptions.ClientError as e:
-            if "ServerSideEncryptionConfigurationNotFoundError" in str(e):
-                self.add_finding(Finding(
-                    rule_id="S3-NO-ENCRYPTION",
-                    severity=Severity.MEDIUM,
-                    title="S3 Bucket Without Default Encryption",
-                    description=f"Bucket {bucket_name} does not have default encryption enabled",
-                    resource_id=bucket_name,
-                    resource_type="AWS::S3::Bucket",
-                    resource_arn=f"arn:aws:s3:::{bucket_name}",
-                    suggestion="Enable default encryption using SSE-S3 or SSE-KMS",
-                ))
-                self._scan_logger.finding("medium", "S3 No Encryption", bucket_name)
-
-    async def _check_s3_versioning(self, s3, bucket_name: str) -> None:
-        """Check if S3 bucket has versioning enabled."""
-        try:
-            versioning = s3.get_bucket_versioning(Bucket=bucket_name)
-            status = versioning.get("Status", "Disabled")
-            
-            if status != "Enabled":
-                self.add_finding(Finding(
-                    rule_id="S3-NO-VERSIONING",
-                    severity=Severity.LOW,
-                    title="S3 Bucket Versioning Not Enabled",
-                    description=f"Bucket {bucket_name} does not have versioning enabled",
-                    resource_id=bucket_name,
-                    resource_type="AWS::S3::Bucket",
-                    resource_arn=f"arn:aws:s3:::{bucket_name}",
-                    suggestion="Enable versioning for data protection and recovery",
-                ))
-        except Exception as e:
-            self._debug_log(f"Error checking versioning for {bucket_name}: {e}")
-
-    async def _check_s3_logging(self, s3, bucket_name: str) -> None:
-        """Check if S3 bucket has access logging enabled."""
-        try:
-            logging_config = s3.get_bucket_logging(Bucket=bucket_name)
-            
-            if not logging_config.get("LoggingEnabled"):
-                self.add_finding(Finding(
-                    rule_id="S3-NO-LOGGING",
-                    severity=Severity.LOW,
-                    title="S3 Bucket Access Logging Not Enabled",
-                    description=f"Bucket {bucket_name} does not have access logging enabled",
-                    resource_id=bucket_name,
-                    resource_type="AWS::S3::Bucket",
-                    resource_arn=f"arn:aws:s3:::{bucket_name}",
-                    suggestion="Enable access logging for audit and security monitoring",
-                ))
-        except Exception as e:
-            self._debug_log(f"Error checking logging for {bucket_name}: {e}")
-
-    # =========================================================================
-    # EC2 SCANNING
-    # =========================================================================
-    
-    async def _scan_ec2_region(self, region: str) -> None:
-        """Scan EC2 resources in a single region."""
-        ec2 = self.aws.get_client("ec2", region=region)
-        
-        # Check security groups
-        await self._check_security_groups(ec2, region)
-        
-        # Check EBS volumes
-        await self._check_ebs_encryption(ec2, region)
-
-    async def _check_security_groups(self, ec2, region: str) -> None:
-        """Check security groups for overly permissive rules."""
-        try:
-            sgs = ec2.describe_security_groups()["SecurityGroups"]
-            
-            for sg in sgs:
-                self._stats["resources_scanned"] += 1
-                sg_id = sg["GroupId"]
-                sg_name = sg.get("GroupName", "Unknown")
-                
-                # Check inbound rules
-                for rule in sg.get("IpPermissions", []):
-                    for ip_range in rule.get("IpRanges", []):
-                        cidr = ip_range.get("CidrIp", "")
-                        
-                        if cidr == "0.0.0.0/0":
-                            port_info = self._get_port_info(rule)
-                            
-                            # Critical if SSH/RDP open to world
-                            if port_info.get("from_port") in (22, 3389):
-                                self.add_finding(Finding(
-                                    rule_id="EC2-SG-OPEN-SENSITIVE-PORT",
-                                    severity=Severity.CRITICAL,
-                                    title="Security Group Open to World on Sensitive Port",
-                                    description=f"Security group {sg_name} ({sg_id}) allows inbound traffic from 0.0.0.0/0 on port {port_info.get('from_port')}",
-                                    resource_id=sg_id,
-                                    resource_type="AWS::EC2::SecurityGroup",
-                                    suggestion="Restrict access to specific IP addresses or CIDR blocks",
-                                    metadata={"region": region, "port": port_info},
-                                ))
-                                self._scan_logger.finding("critical", "Open Sensitive Port", sg_id)
-                            else:
-                                self.add_finding(Finding(
-                                    rule_id="EC2-SG-OPEN-TO-WORLD",
-                                    severity=Severity.MEDIUM,
-                                    title="Security Group Open to World",
-                                    description=f"Security group {sg_name} ({sg_id}) allows inbound traffic from 0.0.0.0/0",
-                                    resource_id=sg_id,
-                                    resource_type="AWS::EC2::SecurityGroup",
-                                    suggestion="Restrict access to specific IP addresses or CIDR blocks",
-                                    metadata={"region": region, "port": port_info},
-                                ))
-                                
-        except Exception as e:
-            self._debug_log(f"Error checking security groups in {region}: {e}")
-
-    def _get_port_info(self, rule: dict) -> dict:
-        """Extract port information from security group rule."""
-        return {
-            "protocol": rule.get("IpProtocol", "all"),
-            "from_port": rule.get("FromPort", 0),
-            "to_port": rule.get("ToPort", 65535),
-        }
-
-    async def _check_ebs_encryption(self, ec2, region: str) -> None:
-        """Check EBS volumes for encryption."""
-        try:
-            volumes = ec2.describe_volumes()["Volumes"]
-            
-            for volume in volumes:
-                self._stats["resources_scanned"] += 1
-                
-                if not volume.get("Encrypted", False):
-                    self.add_finding(Finding(
-                        rule_id="EC2-EBS-NOT-ENCRYPTED",
-                        severity=Severity.MEDIUM,
-                        title="EBS Volume Not Encrypted",
-                        description=f"EBS volume {volume['VolumeId']} is not encrypted",
-                        resource_id=volume["VolumeId"],
-                        resource_type="AWS::EC2::Volume",
-                        suggestion="Enable encryption for EBS volumes to protect data at rest",
-                        metadata={"region": region, "size": volume.get("Size")},
-                    ))
-        except Exception as e:
-            self._debug_log(f"Error checking EBS volumes in {region}: {e}")
-
-    async def _add_finding_async(self, finding: Finding) -> None:
-        """Thread-safe finding addition."""
-        async with self._lock:
-            self.add_finding(finding)
-            if self._progress:
-                self._progress.add_finding(finding.severity.value)
-
-    # =========================================================================
-    # IAM SCANNING
-    # =========================================================================
-    
-    async def _scan_iam(self) -> None:
-        """Scan IAM for misconfigurations."""
-        self._debug_log("Scanning IAM...")
-        
+    def _check_password_policy(self, region: str) -> None:
         iam = self.aws.get_client("iam")
-        
-        # Check password policy
-        await self._check_password_policy(iam)
-        
-        # Check users
-        await self._check_iam_users(iam)
-
-    async def _check_password_policy(self, iam) -> None:
-        """Check IAM password policy."""
+        kind = "AWS::IAM::AccountPasswordPolicy"
         try:
             policy = iam.get_account_password_policy()["PasswordPolicy"]
-            
-            issues = []
-            
-            if policy.get("MinimumPasswordLength", 0) < 14:
-                issues.append("Minimum password length should be at least 14 characters")
-            
-            if not policy.get("RequireSymbols", False):
-                issues.append("Password policy should require symbols")
-            
-            if not policy.get("RequireNumbers", False):
-                issues.append("Password policy should require numbers")
-            
-            if not policy.get("RequireUppercaseCharacters", False):
-                issues.append("Password policy should require uppercase characters")
-            
-            if not policy.get("RequireLowercaseCharacters", False):
-                issues.append("Password policy should require lowercase characters")
-            
-            if issues:
-                self.add_finding(Finding(
-                    rule_id="IAM-WEAK-PASSWORD-POLICY",
-                    severity=Severity.MEDIUM,
-                    title="IAM Password Policy Not Strong Enough",
-                    description="The account password policy does not meet security best practices",
-                    resource_id="AccountPasswordPolicy",
-                    resource_type="AWS::IAM::AccountPasswordPolicy",
-                    suggestion="; ".join(issues),
-                ))
-                self._scan_logger.finding("medium", "Weak Password Policy", "Account")
-                
-        except iam.exceptions.NoSuchEntityException:
-            self.add_finding(Finding(
-                rule_id="IAM-NO-PASSWORD-POLICY",
-                severity=Severity.HIGH,
-                title="No IAM Password Policy Configured",
-                description="The account has no password policy configured",
-                resource_id="AccountPasswordPolicy",
-                resource_type="AWS::IAM::AccountPasswordPolicy",
-                suggestion="Configure a strong password policy for the account",
-            ))
-            self._scan_logger.finding("high", "No Password Policy", "Account")
+        except ClientError as e:
+            if error_code(e) != "NoSuchEntity":
+                raise
+            self._report(
+                "IAM-NO-PASSWORD-POLICY",
+                Severity.MEDIUM,
+                "No IAM Password Policy Configured",
+                "The account uses the AWS default password policy (8 characters)",
+                "AccountPasswordPolicy",
+                kind,
+                "Require at least 14 characters and prevent the reuse of 24 passwords",
+            )
+            return
+        if policy.get("MinimumPasswordLength", 0) < 14:
+            self._report(
+                "IAM-WEAK-PASSWORD-POLICY",
+                Severity.MEDIUM,
+                "IAM Password Policy Too Short",
+                f"Passwords may have only {policy.get('MinimumPasswordLength')} characters",
+                "AccountPasswordPolicy",
+                kind,
+                "Require at least 14 characters",
+            )
+        if policy.get("PasswordReusePrevention", 0) < 24:
+            self._report(
+                "IAM-PASSWORD-REUSE",
+                Severity.LOW,
+                "IAM Password Reuse Not Prevented",
+                "Users can go back to one of their last 24 passwords",
+                "AccountPasswordPolicy",
+                kind,
+                "Set password reuse prevention to 24",
+            )
 
-    async def _check_iam_users(self, iam) -> None:
-        """Check IAM users for security issues."""
-        try:
-            users = list(self.aws.paginate(iam, "list_users", "Users"))
-            
-            for user in users:
-                self._stats["resources_scanned"] += 1
-                username = user["UserName"]
-                
-                # Check MFA
-                mfa_devices = iam.list_mfa_devices(UserName=username)["MFADevices"]
-                
-                if not mfa_devices:
-                    # Check if user has console access
-                    try:
-                        iam.get_login_profile(UserName=username)
-                        # User has console access but no MFA
-                        self.add_finding(Finding(
-                            rule_id="IAM-USER-NO-MFA",
-                            severity=Severity.HIGH,
-                            title="IAM User Without MFA",
-                            description=f"IAM user {username} has console access but no MFA enabled",
-                            resource_id=username,
-                            resource_type="AWS::IAM::User",
-                            resource_arn=user["Arn"],
-                            suggestion="Enable MFA for all IAM users with console access",
-                        ))
-                        self._scan_logger.finding("high", "User No MFA", username)
-                    except iam.exceptions.NoSuchEntityException:
-                        pass  # User has no console access
-                
-                # Check access key age
-                access_keys = iam.list_access_keys(UserName=username)["AccessKeyMetadata"]
-                
-                for key in access_keys:
-                    if key["Status"] == "Active":
-                        key_age = datetime.utcnow().replace(tzinfo=None) - key["CreateDate"].replace(tzinfo=None)
-                        
-                        if key_age > timedelta(days=90):
-                            self.add_finding(Finding(
-                                rule_id="IAM-ACCESS-KEY-OLD",
-                                severity=Severity.MEDIUM,
-                                title="IAM Access Key Not Rotated",
-                                description=f"Access key {key['AccessKeyId']} for user {username} is {key_age.days} days old",
-                                resource_id=key["AccessKeyId"],
-                                resource_type="AWS::IAM::AccessKey",
-                                suggestion="Rotate access keys at least every 90 days",
-                                metadata={"age_days": key_age.days},
-                            ))
-                            
-        except Exception as e:
-            self._debug_log(f"Error checking IAM users: {e}")
+    def _check_users(self, region: str) -> None:
+        iam = self.aws.get_client("iam")
+        for user in self.aws.paginate(iam, "list_users", "Users"):
+            self._count()
+            self._guard("iam", self._check_user, iam, user)
 
-    # =========================================================================
-    # RDS SCANNING
-    # =========================================================================
-    
-    async def _scan_rds_region(self, region: str) -> None:
-        """Scan RDS instances in a single region."""
-        rds = self.aws.get_client("rds", region=region)
-        
+    def _check_user(self, iam: Any, user: dict[str, Any]) -> None:
+        name, arn, kind = user["UserName"], user["Arn"], "AWS::IAM::User"
+        now = datetime.now(timezone.utc)
         try:
-            instances = rds.describe_db_instances()["DBInstances"]
-            
-            for instance in instances:
-                async with self._lock:
-                    self._stats["resources_scanned"] += 1
-                db_id = instance["DBInstanceIdentifier"]
-                
-                # Check public accessibility
-                if instance.get("PubliclyAccessible", False):
-                    self.add_finding(Finding(
-                        rule_id="RDS-PUBLIC-ACCESS",
-                        severity=Severity.CRITICAL,
-                        title="RDS Instance Publicly Accessible",
-                        description=f"RDS instance {db_id} is publicly accessible",
-                        resource_id=db_id,
-                        resource_type="AWS::RDS::DBInstance",
-                        resource_arn=instance.get("DBInstanceArn"),
-                        suggestion="Disable public accessibility unless absolutely necessary",
-                        metadata={"region": region},
-                    ))
-                    self._scan_logger.finding("critical", "RDS Public Access", db_id)
-                
-                # Check encryption
-                if not instance.get("StorageEncrypted", False):
-                    self.add_finding(Finding(
-                        rule_id="RDS-NO-ENCRYPTION",
-                        severity=Severity.HIGH,
-                        title="RDS Instance Not Encrypted",
-                        description=f"RDS instance {db_id} storage is not encrypted",
-                        resource_id=db_id,
-                        resource_type="AWS::RDS::DBInstance",
-                        resource_arn=instance.get("DBInstanceArn"),
-                        suggestion="Enable storage encryption for data protection",
-                        metadata={"region": region},
-                    ))
-                    self._scan_logger.finding("high", "RDS No Encryption", db_id)
-                
-                # Check backup retention
-                retention = instance.get("BackupRetentionPeriod", 0)
-                if retention < 7:
-                    self.add_finding(Finding(
-                        rule_id="RDS-LOW-BACKUP-RETENTION",
-                        severity=Severity.MEDIUM,
-                        title="RDS Instance Low Backup Retention",
-                        description=f"RDS instance {db_id} has backup retention of only {retention} days",
-                        resource_id=db_id,
-                        resource_type="AWS::RDS::DBInstance",
-                        suggestion="Increase backup retention to at least 7 days",
-                        metadata={"region": region, "retention_days": retention},
-                    ))
-                    
-        except Exception as e:
-            self._debug_log(f"Error scanning RDS in {region}: {e}")
+            login = iam.get_login_profile(UserName=name)["LoginProfile"]
+        except ClientError as e:
+            if error_code(e) != "NoSuchEntity":
+                raise
+            login = None
+        if login:
+            if not iam.list_mfa_devices(UserName=name)["MFADevices"]:
+                self._report(
+                    "IAM-USER-NO-MFA",
+                    Severity.HIGH,
+                    "IAM User Without MFA",
+                    f"User {name} can sign in to the console without MFA",
+                    name,
+                    kind,
+                    "Enable MFA, or move the user to IAM Identity Center",
+                    arn,
+                )
+            last = user.get("PasswordLastUsed") or login["CreateDate"]
+            if now - last > timedelta(days=45):
+                self._report(
+                    "IAM-UNUSED-CREDENTIAL",
+                    Severity.MEDIUM,
+                    "Unused Console Password",
+                    f"User {name} has not used the console password for {(now - last).days} days",
+                    name,
+                    kind,
+                    "Remove credentials that are not used for 45 days",
+                    arn,
+                    discriminator="password",
+                )
+        if (
+            iam.list_attached_user_policies(UserName=name)["AttachedPolicies"]
+            or iam.list_user_policies(UserName=name)["PolicyNames"]
+        ):
+            self._report(
+                "IAM-USER-DIRECT-POLICY",
+                Severity.LOW,
+                "Policy Attached Directly to User",
+                f"User {name} gets permissions directly, not through a group or role",
+                name,
+                kind,
+                "Attach policies to groups or roles",
+                arn,
+            )
+        for key in self.aws.paginate(iam, "list_access_keys", "AccessKeyMetadata", UserName=name):
+            if key["Status"] != "Active":
+                continue
+            key_id, age = key["AccessKeyId"], (now - key["CreateDate"]).days
+            if age > 90:
+                self._report(
+                    "IAM-ACCESS-KEY-OLD",
+                    Severity.MEDIUM,
+                    "IAM Access Key Not Rotated",
+                    f"Access key {key_id} of user {name} is {age} days old",
+                    key_id,
+                    "AWS::IAM::AccessKey",
+                    "Rotate access keys every 90 days, or use roles",
+                    age_days=age,
+                )
+            used = iam.get_access_key_last_used(AccessKeyId=key_id)["AccessKeyLastUsed"]
+            idle = (now - used.get("LastUsedDate", key["CreateDate"])).days
+            if idle > 45:
+                self._report(
+                    "IAM-UNUSED-CREDENTIAL",
+                    Severity.MEDIUM,
+                    "Unused Access Key",
+                    f"Access key {key_id} of user {name} has not been used for {idle} days",
+                    key_id,
+                    "AWS::IAM::AccessKey",
+                    "Remove credentials that are not used for 45 days",
+                    idle_days=idle,
+                )
 
-    # =========================================================================
-    # LAMBDA SCANNING
-    # =========================================================================
-    
-    # List of outdated runtimes
-    OUTDATED_RUNTIMES = [
-        "python2.7", "python3.6", "python3.7",
-        "nodejs10.x", "nodejs12.x",
-        "ruby2.5",
-        "dotnetcore2.1",
-    ]
-    
-    async def _scan_lambda_region(self, region: str) -> None:
-        """Scan Lambda functions in a single region."""
-        lambda_client = self.aws.get_client("lambda", region=region)
-        
-        try:
-            functions = lambda_client.list_functions()["Functions"]
-            
-            for func in functions:
-                async with self._lock:
-                    self._stats["resources_scanned"] += 1
-                func_name = func["FunctionName"]
-                
-                # Check for outdated runtime
-                runtime = func.get("Runtime", "")
-                if runtime in self.OUTDATED_RUNTIMES:
-                    self.add_finding(Finding(
-                        rule_id="LAMBDA-OUTDATED-RUNTIME",
-                        severity=Severity.MEDIUM,
-                        title="Lambda Function Using Outdated Runtime",
-                        description=f"Function {func_name} uses outdated runtime: {runtime}",
-                        resource_id=func_name,
-                        resource_type="AWS::Lambda::Function",
-                        resource_arn=func["FunctionArn"],
-                        suggestion="Update to a supported runtime version",
-                        metadata={"region": region, "runtime": runtime},
-                    ))
-                
-                # Check for missing DLQ
-                if not func.get("DeadLetterConfig"):
-                    self.add_finding(Finding(
-                        rule_id="LAMBDA-NO-DLQ",
-                        severity=Severity.LOW,
-                        title="Lambda Function Missing Dead Letter Queue",
-                        description=f"Function {func_name} has no DLQ configured",
-                        resource_id=func_name,
-                        resource_type="AWS::Lambda::Function",
-                        resource_arn=func["FunctionArn"],
-                        suggestion="Configure a Dead Letter Queue for error handling",
-                        metadata={"region": region},
-                    ))
-                    
-        except Exception as e:
-            self._debug_log(f"Error scanning Lambda in {region}: {e}")
+    # -- RDS ---------------------------------------------------------------------
 
-    # =========================================================================
-    # VPC SCANNING
-    # =========================================================================
-    
-    async def _scan_vpc_region(self, region: str) -> None:
-        """Scan VPCs in a single region."""
-        ec2 = self.aws.get_client("ec2", region=region)
-        
-        try:
-            vpcs = ec2.describe_vpcs()["Vpcs"]
-            
-            for vpc in vpcs:
-                async with self._lock:
-                    self._stats["resources_scanned"] += 1
-                vpc_id = vpc["VpcId"]
-                
-                # Check VPC Flow Logs
-                flow_logs = ec2.describe_flow_logs(
-                    Filters=[{"Name": "resource-id", "Values": [vpc_id]}]
-                )["FlowLogs"]
-                
-                if not flow_logs:
-                    self.add_finding(Finding(
-                        rule_id="VPC-NO-FLOW-LOGS",
-                        severity=Severity.MEDIUM,
-                        title="VPC Flow Logs Not Enabled",
-                        description=f"VPC {vpc_id} does not have flow logs enabled",
-                        resource_id=vpc_id,
-                        resource_type="AWS::EC2::VPC",
-                        suggestion="Enable VPC Flow Logs for network traffic monitoring",
-                        metadata={"region": region},
-                    ))
-                    self._scan_logger.finding("medium", "VPC No Flow Logs", vpc_id)
-                    
-        except Exception as e:
-            self._debug_log(f"Error scanning VPCs in {region}: {e}")
+    def _check_rds(self, region: str) -> None:
+        rds = self.aws.get_client("rds", region)
+        kind = "AWS::RDS::DBInstance"
+        for db in self.aws.paginate(rds, "describe_db_instances", "DBInstances"):
+            self._count()
+            name, arn = db["DBInstanceIdentifier"], db.get("DBInstanceArn")
+            if db.get("PubliclyAccessible"):
+                self._report(
+                    "RDS-PUBLIC-ACCESS",
+                    Severity.CRITICAL,
+                    "RDS Instance Publicly Accessible",
+                    f"RDS instance {name} in {region} has a public address",
+                    name,
+                    kind,
+                    "Turn off public access and connect through the VPC",
+                    arn,
+                    region=region,
+                )
+            if not db.get("StorageEncrypted"):
+                self._report(
+                    "RDS-NO-ENCRYPTION",
+                    Severity.HIGH,
+                    "RDS Instance Not Encrypted",
+                    f"The storage of RDS instance {name} in {region} is not encrypted",
+                    name,
+                    kind,
+                    "Restore an encrypted copy of a snapshot and switch to it",
+                    arn,
+                    region=region,
+                )
+            # Read replicas keep no backups of their own.
+            days = db.get("BackupRetentionPeriod", 0)
+            if days < 7 and not db.get("ReadReplicaSourceDBInstanceIdentifier"):
+                self._report(
+                    "RDS-LOW-BACKUP-RETENTION",
+                    Severity.MEDIUM,
+                    "RDS Backup Retention Too Short",
+                    f"RDS instance {name} in {region} keeps backups for {days} days",
+                    name,
+                    kind,
+                    "Keep backups for at least 7 days",
+                    arn,
+                    region=region,
+                    retention_days=days,
+                )
+            if not db.get("AutoMinorVersionUpgrade"):
+                self._report(
+                    "RDS-NO-MINOR-UPGRADE",
+                    Severity.LOW,
+                    "RDS Automatic Minor Upgrades Are Off",
+                    f"RDS instance {name} in {region} does not install minor updates",
+                    name,
+                    kind,
+                    "Enable automatic minor version upgrades",
+                    arn,
+                    region=region,
+                )
 
-    # =========================================================================
-    # CLOUDTRAIL SCANNING
-    # =========================================================================
-    
-    async def _scan_cloudtrail(self, regions: list[str]) -> None:
-        """Scan CloudTrail for misconfigurations."""
-        self._debug_log("Scanning CloudTrail...")
-        
-        # CloudTrail is global, just check once
-        cloudtrail = self.aws.get_client("cloudtrail", region=regions[0] if regions else "us-east-1")
-        
+    # -- Lambda ------------------------------------------------------------------
+
+    def _check_lambda(self, region: str) -> None:
+        from src.scanners.secrets.patterns import get_all_patterns
+        from src.scanners.secrets.scanner import load_rules
+
+        client = self.aws.get_client("lambda", region)
+        detector = SecretDetector(
+            get_all_patterns(), load_rules(get_settings().secret_rules_path), None
+        )
+        for function in self.aws.paginate(client, "list_functions", "Functions"):
+            self._count()
+            self._guard("lambda", self._check_function, client, function, region, detector)
+
+    def _check_function(
+        self, client: Any, function: dict[str, Any], region: str, detector: SecretDetector
+    ) -> None:
+        name, arn, kind = function["FunctionName"], function["FunctionArn"], "AWS::Lambda::Function"
+        runtime = function.get("Runtime", "")
+        if runtime in DEPRECATED_RUNTIMES:
+            self._report(
+                "LAMBDA-OUTDATED-RUNTIME",
+                Severity.MEDIUM,
+                "Lambda Runtime Is Deprecated",
+                f"Function {name} in {region} uses {runtime}, which gets no security updates",
+                name,
+                kind,
+                "Move to a supported runtime",
+                arn,
+                region=region,
+                runtime=runtime,
+            )
+        variables = function.get("Environment", {}).get("Variables", {})
+        text = "\n".join(f'{k}="{v}"' for k, v in variables.items())
+        for hit in detector.detect(text, "lambda.env"):
+            self._report(
+                "LAMBDA-ENV-SECRET",
+                hit.severity,
+                "Secret in Lambda Environment Variable",
+                f"Function {name} in {region}: {hit.title} in an environment variable",
+                name,
+                kind,
+                "Store the value in Secrets Manager or Parameter Store, then rotate it",
+                arn,
+                region=region,
+                matched_value=hit.metadata["matched_value"],
+                variable=hit.metadata["line_content"].split("=", 1)[0],
+                discriminator=hit.metadata["line_content"],
+            )
         try:
-            trails = cloudtrail.describe_trails()["trailList"]
-            
-            if not trails:
-                self.add_finding(Finding(
-                    rule_id="CLOUDTRAIL-NOT-ENABLED",
-                    severity=Severity.CRITICAL,
-                    title="CloudTrail Not Enabled",
-                    description="No CloudTrail trails are configured for this account",
-                    resource_id="CloudTrail",
-                    resource_type="AWS::CloudTrail::Trail",
-                    suggestion="Enable CloudTrail for audit logging and compliance",
-                ))
-                self._scan_logger.finding("critical", "CloudTrail Not Enabled", "Account")
-                return
-            
-            for trail in trails:
-                self._stats["resources_scanned"] += 1
-                trail_name = trail["Name"]
-                
-                # Check if trail is multi-region
-                if not trail.get("IsMultiRegionTrail", False):
-                    self.add_finding(Finding(
-                        rule_id="CLOUDTRAIL-NOT-MULTIREGION",
-                        severity=Severity.MEDIUM,
-                        title="CloudTrail Not Multi-Region",
-                        description=f"Trail {trail_name} is not configured for multi-region logging",
-                        resource_id=trail_name,
-                        resource_type="AWS::CloudTrail::Trail",
-                        resource_arn=trail.get("TrailARN"),
-                        suggestion="Enable multi-region logging for comprehensive audit coverage",
-                    ))
-                
-                # Check log file validation
-                if not trail.get("LogFileValidationEnabled", False):
-                    self.add_finding(Finding(
-                        rule_id="CLOUDTRAIL-NO-LOG-VALIDATION",
-                        severity=Severity.MEDIUM,
-                        title="CloudTrail Log File Validation Not Enabled",
-                        description=f"Trail {trail_name} does not have log file validation enabled",
-                        resource_id=trail_name,
-                        resource_type="AWS::CloudTrail::Trail",
-                        resource_arn=trail.get("TrailARN"),
-                        suggestion="Enable log file validation to detect log tampering",
-                    ))
-                    
-        except Exception as e:
-            self._debug_log(f"Error scanning CloudTrail: {e}")
+            policy = json.loads(client.get_policy(FunctionName=name)["Policy"])
+        except ClientError as e:
+            if error_code(e) != "ResourceNotFoundException":
+                raise
+            policy = {}
+        for statement in as_list(policy.get("Statement")):
+            if statement.get("Effect") == "Allow" and is_public_principal(
+                statement.get("Principal")
+            ):
+                condition = statement.get("Condition")
+                url = "lambda:FunctionUrlAuthType" in json.dumps(condition or {})
+                if condition and not url:
+                    continue
+                self._report(
+                    "LAMBDA-PUBLIC",
+                    Severity.HIGH,
+                    "Lambda Function Is Public",
+                    f"Anyone can invoke function {name} in {region}"
+                    + (" through its function URL" if url else ""),
+                    name,
+                    kind,
+                    "Restrict the resource policy, or set the function URL to AWS_IAM",
+                    arn,
+                    region=region,
+                    discriminator="url" if url else "policy",
+                )
+
+    # -- VPC, CloudTrail, KMS, GuardDuty -----------------------------------------
+
+    def _check_vpc(self, region: str) -> None:
+        ec2 = self.aws.get_client("ec2", region)
+        logged = {
+            log["ResourceId"]
+            for log in self.aws.paginate(ec2, "describe_flow_logs", "FlowLogs")
+            if log.get("FlowLogStatus", "ACTIVE") == "ACTIVE"
+        }
+        for vpc in self.aws.paginate(ec2, "describe_vpcs", "Vpcs"):
+            self._count()
+            if vpc["VpcId"] not in logged:
+                self._report(
+                    "VPC-NO-FLOW-LOGS",
+                    Severity.MEDIUM,
+                    "VPC Flow Logs Not Enabled",
+                    f"VPC {vpc['VpcId']} in {region} has no flow logs",
+                    vpc["VpcId"],
+                    "AWS::EC2::VPC",
+                    "Enable VPC Flow Logs, at least for rejected traffic",
+                    region=region,
+                )
+
+    def _check_cloudtrail(self, region: str) -> None:
+        client = self.aws.get_client("cloudtrail", region)
+        kind = "AWS::CloudTrail::Trail"
+        trails = client.describe_trails(includeShadowTrails=True)["trailList"]
+        covered = False
+        for trail in trails:
+            self._count()
+            name, arn = trail["Name"], trail.get("TrailARN")
+            logging = client.get_trail_status(Name=arn or name).get("IsLogging", False)
+            if not logging:
+                self._report(
+                    "CLOUDTRAIL-NOT-LOGGING",
+                    Severity.HIGH,
+                    "CloudTrail Trail Is Stopped",
+                    f"Trail {name} exists but does not record events",
+                    name,
+                    kind,
+                    "Start logging and find out who stopped it",
+                    arn,
+                )
+            covered = covered or (logging and trail.get("IsMultiRegionTrail", False))
+            if not trail.get("LogFileValidationEnabled"):
+                self._report(
+                    "CLOUDTRAIL-NO-LOG-VALIDATION",
+                    Severity.MEDIUM,
+                    "CloudTrail Log File Validation Not Enabled",
+                    f"Trail {name} does not create digest files",
+                    name,
+                    kind,
+                    "Enable log file validation to detect changed logs",
+                    arn,
+                )
+            if not trail.get("KmsKeyId"):
+                self._report(
+                    "CLOUDTRAIL-NO-KMS",
+                    Severity.LOW,
+                    "CloudTrail Logs Not Encrypted With KMS",
+                    f"Trail {name} does not use a KMS key",
+                    name,
+                    kind,
+                    "Encrypt the trail with a customer managed KMS key",
+                    arn,
+                )
+        if not trails:
+            self._report(
+                "CLOUDTRAIL-NOT-ENABLED",
+                Severity.CRITICAL,
+                "CloudTrail Not Enabled",
+                f"No CloudTrail trail was found (checked in {region})",
+                "CloudTrail",
+                kind,
+                "Create a multi-region trail",
+            )
+        elif not covered:
+            self._report(
+                "CLOUDTRAIL-NOT-MULTIREGION",
+                Severity.MEDIUM,
+                "No Active Multi-Region Trail",
+                "No running trail records events in all regions",
+                "CloudTrail",
+                kind,
+                "Enable multi-region logging on one trail",
+            )
+
+    def _check_kms(self, region: str) -> None:
+        kms = self.aws.get_client("kms", region)
+        for item in self.aws.paginate(kms, "list_keys", "Keys"):
+            key = kms.describe_key(KeyId=item["KeyId"])["KeyMetadata"]
+            if (
+                key.get("KeyManager") != "CUSTOMER"
+                or key.get("KeyState") != "Enabled"
+                or key.get("KeySpec") != "SYMMETRIC_DEFAULT"
+                or key.get("Origin") != "AWS_KMS"
+            ):
+                continue  # rotation applies only to enabled symmetric customer keys
+            self._count()
+            if not kms.get_key_rotation_status(KeyId=item["KeyId"])["KeyRotationEnabled"]:
+                self._report(
+                    "KMS-NO-ROTATION",
+                    Severity.LOW,
+                    "KMS Key Rotation Not Enabled",
+                    f"KMS key {item['KeyId']} in {region} is not rotated",
+                    item["KeyId"],
+                    "AWS::KMS::Key",
+                    "Enable automatic key rotation",
+                    key.get("Arn"),
+                    region=region,
+                )
+
+    def _check_guardduty(self, region: str) -> None:
+        client = self.aws.get_client("guardduty", region)
+        detectors = client.list_detectors()["DetectorIds"]
+        if not any(client.get_detector(DetectorId=d)["Status"] == "ENABLED" for d in detectors):
+            self._report(
+                "GUARDDUTY-NOT-ENABLED",
+                Severity.MEDIUM,
+                "GuardDuty Not Enabled",
+                f"GuardDuty is not active in {region}",
+                region,
+                "AWS::GuardDuty::Detector",
+                "Enable GuardDuty in every region in use",
+                region=region,
+            )

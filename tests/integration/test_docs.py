@@ -11,7 +11,8 @@ from src.config.settings import Settings
 from src.main import app
 
 ROOT = Path(__file__).parents[2]
-DOCS = [ROOT / "README.md", ROOT / "SECURITY.md", ROOT / "CONTRIBUTING.md"]
+GUIDE = ROOT / "HOW_TO_USE.md"
+DOCS = [GUIDE, *(ROOT / f"{n}.md" for n in ("README", "SECURITY", "CONTRIBUTING", "CHANGELOG"))]
 DOCS += sorted(p for p in (ROOT / "docs").glob("*.md") if p.name != "ASSESSMENT.md")
 # Read directly from the environment, not through Settings
 OTHER_VARIABLES = {"env_file"}
@@ -64,6 +65,48 @@ def test_every_command_is_documented():
         for sub in getattr(command, "commands", {None: command}):
             full = " ".join(filter(None, ("fufufafa", name, sub)))
             assert f"`{full}" in text, full
+
+
+def anchors(path):
+    """The anchors that GitHub makes from the headings of a file."""
+    text = re.sub(r"```.*?```", "", path.read_text(), flags=re.DOTALL)
+    titles = re.findall(r"^#+ (.+)$", text, re.MULTILINE)
+    return {re.sub(r"[^\w\- ]", "", t.lower()).strip("\ufe0f").replace(" ", "-") for t in titles}
+
+
+def test_links_point_to_headings():
+    for path in DOCS:
+        for link, anchor in re.findall(r"\]\((?!https?:)([^)#]*)#([^)]+)\)", path.read_text()):
+            target = path.parent / link if link else path
+            assert anchor in anchors(target), f"{path.name}: {link}#{anchor}"
+
+
+def test_quoted_messages_exist():
+    """A solution is useless if the program says something else."""
+    source = "".join(p.read_text() for p in (ROOT / "src").rglob("*.py"))
+    for message in (
+        "Checkov is not installed",
+        "Trivy is needed to scan images",
+        "Failed to list regions",
+        "Failed to assume role",
+        "Target path does not exist",
+        "Failed to clone",
+        "File larger than the size limit was not scanned",
+        "Only the newest",
+        "Shallow clone: older commits are not available",
+        "The git history was not scanned",
+        "Scan the root of the repository instead",
+        "File not readable",
+        "No infrastructure code was found in the target",
+        "A manifest is not valid YAML (a Helm template?)",
+        "Checkov did not finish within",
+        "Invalid configuration",
+        "Is the database running?",
+        "Set FUFUFAFA_WEBHOOK_URL to use --notify",
+        "belongs to AWS account",
+        "Cannot read baseline",
+    ):
+        assert message in source and message in GUIDE.read_text(), message
 
 
 def test_links_point_to_files():

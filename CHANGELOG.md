@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.4.0] - 2026-12-19
 
 [docs/ASSESSMENT.md](docs/ASSESSMENT.md) describes each defect of 0.3.0, [docs/BENCHMARKS.md](docs/BENCHMARKS.md) the measurements.
 
@@ -51,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FUFUFAFA_AWS_EXTERNAL_ID`, `FUFUFAFA_ENV_FILE`
 - Secrets in JDBC URLs, PHP constants, XML settings and `curl -u`; UTF-16 files without a byte order mark; `.vscode` and `.idea`
 - End-of-life operating systems in images (`IMAGE-OS-END-OF-LIFE`); scripts run with `bash <(curl ...)`
+- [HOW_TO_USE.md](HOW_TO_USE.md): a guide for new users, with common errors and their solutions
 - Benchmarks for accuracy and performance; dependency audit, SBOM and image build in CI; documentation in `docs/`
 
 ### Fixed
@@ -168,6 +169,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Date | Milestone |
 |------|-----------|
+| 2026-12-19 | v0.4.0 - Attack paths, deeper IAM analysis, more compliance frameworks, and security fixes |
 | 2026-12-18 | v0.3.0 - Working rules, container scanner, reports, and many fixes |
 | 2026-01-20 | v0.2.0 - Bug fixes and quality improvements |
 | 2026-01-15 | v0.1.0 - Initial release with core scanning features |

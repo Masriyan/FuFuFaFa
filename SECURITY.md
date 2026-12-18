@@ -2,7 +2,10 @@
 
 ## Supported Versions
 
-Only the latest release gets security fixes.
+| Version | Security fixes |
+|---|---|
+| 0.4.x | Yes |
+| 0.3.x and older | No. Please update |
 
 ## Reporting a Vulnerability
 

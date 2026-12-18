@@ -4,13 +4,15 @@ First off, thank you for considering contributing to **FuFuFaFa**! 🎉 Your con
 
 ## 📋 Table of Contents
 
-- [Code of Conduct](#code-of-conduct)
-- [Getting Started](#getting-started)
+- [Code of Conduct](#-code-of-conduct)
+- [Getting Started](#-getting-started)
 - [Development Setup](#development-setup)
-- [How to Contribute](#how-to-contribute)
-- [Pull Request Process](#pull-request-process)
-- [Coding Standards](#coding-standards)
-- [Testing Guidelines](#testing-guidelines)
+- [How to Contribute](#-how-to-contribute)
+- [Pull Request Process](#-pull-request-process)
+- [Coding Standards](#-coding-standards)
+- [Testing Guidelines](#-testing-guidelines)
+- [Documentation](#-documentation)
+- [Getting Help](#-getting-help)
 
 ---
 
@@ -32,12 +34,12 @@ This project adheres to the [Contributor Covenant Code of Conduct](CODE_OF_CONDU
 ### Development Setup
 
 ```bash
-# 1. Fork and clone the repository
-git clone https://github.com/Masriyan/FuFuFaFa.git
+# 1. Fork the repository on GitHub, then clone your fork
+git clone https://github.com/YOUR-NAME/FuFuFaFa.git
 cd FuFuFaFa
 
 # 2. Create a virtual environment
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 
 # 3. Install development dependencies
@@ -56,13 +58,13 @@ pytest
 
 ### Reporting Bugs
 
-Before creating a bug report, please check existing issues to avoid duplicates.
+Before creating a bug report, please check the [common errors](HOW_TO_USE.md#common-errors-and-how-to-solve-them) and the existing issues. Report security problems [privately](SECURITY.md), not as an issue.
 
 **When reporting a bug, include:**
-- Your operating system and Python version
+- The output of `fufufafa --version`, your operating system and Python version
 - Steps to reproduce the issue
 - Expected vs actual behavior
-- Error messages and stack traces
+- The error message, with `fufufafa --debug`. Remove account numbers, names and secrets first
 - Screenshots if applicable
 
 ### Suggesting Features
@@ -88,12 +90,11 @@ Feature requests are welcome! Please provide:
 
 ### Before Submitting
 
-- [ ] Update documentation if needed
+- [ ] Update the documentation and [CHANGELOG.md](CHANGELOG.md)
 - [ ] Add tests for new functionality
 - [ ] Ensure all tests pass (`pytest`)
-- [ ] Run code formatters (`black`, `isort`)
-- [ ] Run type checker (`mypy src/`)
-- [ ] Run linter (`flake8 src/`)
+- [ ] Run the formatters, the linter and the type checker, see [Coding Standards](#-coding-standards)
+- [ ] Run `python -m benchmarks.accuracy` after a change in detection, and `fufufafa rules validate` after a change in `rules/`
 
 ### PR Guidelines
 
@@ -122,7 +123,7 @@ We use the following tools to maintain code quality:
 |------|---------|---------|
 | **Black** | Code formatting | `black src/ tests/ benchmarks/` |
 | **isort** | Import sorting | `isort src/ tests/ benchmarks/` |
-| **flake8** | Linting | `flake8 src/` |
+| **flake8** | Linting | `flake8 src/ tests/ benchmarks/` |
 | **mypy** | Type checking | `mypy src/` |
 
 ### Code Guidelines
@@ -194,7 +195,6 @@ def test_key_in_code():
 - Every rule in `rules/*.yaml` needs a sample in `tests/samples.py`. A test fails if one is missing.
 - Test the corrected version too: a check must stay quiet once the problem is fixed.
 - A check that cannot run must call `add_error()`. Unknown is not clean.
-
 - A new AWS rule needs an entry in `src/scanners/aws_cloud/knowledge.py`, and usually one in `src/core/compliance_mapper.py`.
 - Commands and settings in the documentation are tested: `tests/integration/test_docs.py`.
 
@@ -217,6 +217,21 @@ See [rules/README.md](rules/README.md) for the rule format.
 
 ---
 
+## 📚 Documentation
+
+| File | Content |
+|------|---------|
+| [README.md](README.md) | Overview |
+| [HOW_TO_USE.md](HOW_TO_USE.md) | Steps for new users, and common errors |
+| [docs/CLI.md](docs/CLI.md), [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every command and setting |
+| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Less common problems |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [docs/COMPLIANCE.md](docs/COMPLIANCE.md) | How it works, and how well |
+| [CHANGELOG.md](CHANGELOG.md) | What changed for users |
+
+A new or changed error message belongs in `HOW_TO_USE.md` too, if users are likely to see it.
+
+---
+
 ## 🏷️ Issue Labels
 
 | Label | Description |
@@ -233,7 +248,7 @@ See [rules/README.md](rules/README.md) for the rule format.
 ## 💬 Getting Help
 
 - **GitHub Issues** - For bugs and feature requests
-- **Discussions** - For questions and ideas
+- **[Discussions](https://github.com/Masriyan/FuFuFaFa/discussions)** - For questions and ideas
 
 ---
 

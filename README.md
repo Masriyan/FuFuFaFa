@@ -14,8 +14,8 @@
   <a href="https://github.com/Masriyan/FuFuFaFa/issues">
     <img src="https://img.shields.io/github/issues/Masriyan/FuFuFaFa?style=for-the-badge&color=orange" alt="Issues">
   </a>
-  <a href="https://pypi.org/project/fufufafa/">
-    <img src="https://img.shields.io/pypi/v/fufufafa?style=for-the-badge&color=yellow" alt="PyPI">
+  <a href="https://github.com/Masriyan/FuFuFaFa/actions/workflows/ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/Masriyan/FuFuFaFa/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI">
   </a>
   <a href="https://www.python.org/">
     <img src="https://img.shields.io/badge/Python-3.10%2B-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python">
@@ -32,7 +32,8 @@
   <a href="#-key-features">Key Features</a> •
   <a href="#-installation">Installation</a> •
   <a href="#-quick-start">Quick Start</a> •
-  <a href="#-usage-guide">Usage Guide</a> •
+  <a href="HOW_TO_USE.md">How to Use</a> •
+  <a href="#-usage-guide">Commands</a> •
   <a href="#-cicd">CI/CD</a> •
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
@@ -62,7 +63,7 @@ You need Python 3.10 or newer, and git.
 ```bash
 git clone https://github.com/Masriyan/FuFuFaFa.git
 cd FuFuFaFa
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 pip install ".[iac]"
 ```
@@ -87,6 +88,8 @@ fufufafa cloud scan my-aws-profile
 fufufafa --help
 ```
 
+**New here?** [HOW_TO_USE.md](HOW_TO_USE.md) goes through it step by step, and explains the common errors with their solutions.
+
 ---
 
 ## 📖 Usage Guide
@@ -100,7 +103,7 @@ fufufafa secret scan https://github.com/org/repo           # private: set FUFUFA
 fufufafa secret scan ./repo --rules ./my-rules.yaml        # add your own rules
 ```
 
-To skip a false positive, add a `fufufafa:ignore` comment to the line. To skip files, list globs in `.fufufafaignore` at the root of the scanned directory. Both are ignored for git URLs, and with `--no-ignores`: use it for code of somebody else. [rules/README.md](rules/README.md) explains the rule format.
+To skip a false positive, add a `fufufafa:ignore` comment to the line. To skip files, list globs in `.fufufafaignore` at the root of the scanned directory. Neither is used for git URLs, or with `--no-ignores`. Use that option for code of somebody else. [rules/README.md](rules/README.md) explains the rule format.
 
 ### ☁️ AWS
 
@@ -166,7 +169,7 @@ fufufafa container scan nginx:1.27        # image, needs Trivy
 | 1 | At least one finding at or above `--fail-on` |
 | 2 | Error, or the scan is incomplete |
 
-More: [commands](docs/CLI.md) · [settings and AWS permissions](docs/CONFIGURATION.md) · [troubleshooting](docs/TROUBLESHOOTING.md) · [benchmarks](docs/BENCHMARKS.md)
+More: [how to use](HOW_TO_USE.md) · [commands](docs/CLI.md) · [settings and AWS permissions](docs/CONFIGURATION.md) · [troubleshooting](docs/TROUBLESHOOTING.md) · [benchmarks](docs/BENCHMARKS.md)
 
 Settings come from `FUFUFAFA_*` variables or a `.env` file; see [.env.example](.env.example).
 
@@ -220,9 +223,11 @@ docker run --rm -v "$PWD:/work:ro" fufufafa secret scan /work
 
 We welcome contributions! Please see our [Contributing Guide](CONTRIBUTING.md) for details.
 
+- **Something does not work?** See the [common errors](HOW_TO_USE.md#common-errors-and-how-to-solve-them)
+- **Question?** Ask in the [Discussions](https://github.com/Masriyan/FuFuFaFa/discussions)
 - **Found a bug?** Open an [Issue](https://github.com/Masriyan/FuFuFaFa/issues)
 - **Security concern?** See [SECURITY.md](SECURITY.md)
-- **Code of Conduct?** See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- **Code of Conduct:** see [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 
 ---
 

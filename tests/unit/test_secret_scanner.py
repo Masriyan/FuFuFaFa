@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import subprocess
 import time
 
 import pytest
@@ -25,6 +27,7 @@ from src.scanners.secrets.patterns import (
 from src.scanners.secrets.scanner import SecretScanner, load_rules
 from src.utils.git_helper import GitHelper, redact_url
 from tests.samples import (
+    ALNUM,
     PASSWORD,
     SAMPLES,
     aws_key_id,
@@ -321,11 +324,119 @@ class TestHistory:
 
     def test_token_is_removed_from_clone_errors(self, monkeypatch):
         def fail(url, *args, **kwargs):
-            assert PASSWORD in url
-            raise GitCommandError(["git", "clone", url], 128, stderr=url)
+            leak = f"https://x:{PASSWORD}@github.com/o/r"
+            raise GitCommandError(["git", "clone", leak], 128, stderr=leak)
 
         monkeypatch.setattr("src.utils.git_helper.Repo.clone_from", fail)
         with pytest.raises(GitError) as caught:
             GitHelper("https://github.com/o/r", auth_token=PASSWORD)
         assert PASSWORD not in str(caught.value)
         assert redact_url(f"https://u:{PASSWORD}@h/r") == "https://h/r"
+
+    def test_replaced_key_is_still_found_in_history(self, git_repo):
+        """Both keys look the same once they are masked."""
+        path, commit = git_repo
+        old, new = aws_key_id(), aws_key_id()[:-6] + "QRSTUV"
+        first = commit({"a.py": f'k = "{old}"\n'})
+        commit({"a.py": f'k = "{new}"\n'})
+        findings = scan(path)["findings"]
+        assert len(findings) == 2
+        gone = next(f for f in findings if not f["metadata"]["in_current_files"])
+        assert gone["commit_hash"] == first
+
+    def test_history_of_a_subdirectory(self, git_repo):
+        path, commit = git_repo
+        commit({"sub/a.py": "x = 1\n"})
+        quiet = scan(path / "sub")
+        assert quiet["metadata"]["history"] == "not_scanned_inside_a_repository"
+        assert quiet["status"] == "completed"
+        assert scan(path / "sub", scan_git_history=True)["status"] == "partial"
+        assert scan(path, scan_git_history=True)["metadata"]["history"] == "scanned"
+
+
+class TestGitToken:
+    """The token goes to one host only, and never through the URL."""
+
+    def clone(self, monkeypatch, url, **options):
+        seen = {}
+
+        def clone(address, target, env):
+            seen.update(url=address, env=env)
+            raise GitCommandError(["git"], 128)
+
+        monkeypatch.setattr("src.utils.git_helper.Repo.clone_from", clone)
+        with pytest.raises(GitError):
+            GitHelper(url, auth_token=PASSWORD, **options)
+        return seen
+
+    def test_other_hosts_do_not_get_it(self, monkeypatch):
+        for url in ("https://evil.test/r.git", "https://github.com.evil.test/r.git"):
+            assert PASSWORD not in str(self.clone(monkeypatch, url))
+        assert PASSWORD not in str(self.clone(monkeypatch, "http://github.com/o/r.git"))
+
+    def test_git_gets_it_for_the_right_host(self, monkeypatch):
+        seen = self.clone(monkeypatch, "https://git.corp.test/r.git", token_host="git.corp.test")
+        assert PASSWORD not in seen["url"]
+
+        def ask(host):
+            return subprocess.run(
+                ["git", "credential", "fill"],
+                input=f"protocol=https\nhost={host}\n\n",
+                env={**os.environ, **seen["env"]},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            ).stdout
+
+        assert seen["env"]["GIT_ASKPASS"] == ""  # no dialog on a desktop
+        assert f"password={PASSWORD}" in ask("git.corp.test")
+        assert PASSWORD not in ask("evil.test")
+
+
+class TestFileHandling:
+    def test_encodings(self, tmp_path):
+        text = f'$k = "{aws_key_id()}"\r\n' + "# comment\r\n" * 20
+        (tmp_path / "le.ps1").write_bytes(text.encode("utf-16-le"))
+        (tmp_path / "be.ps1").write_bytes(text.encode("utf-16-be"))
+        assert {f["file_path"] for f in scan(tmp_path)["findings"]} == {"le.ps1", "be.ps1"}
+
+    def test_excluded_files_are_counted(self, tmp_path):
+        for name in (".vscode/settings.json", "skip.txt", "node_modules/a.js"):
+            path = tmp_path / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(f'k = "{aws_key_id()}"\n')
+        result = scan(tmp_path, exclude_patterns=["*.txt"])
+        assert [f["file_path"] for f in result["findings"]] == [".vscode/settings.json"]
+        assert result["metadata"]["files_excluded"] == 1
+        assert result["metadata"]["directories_excluded"] == 1
+
+    def test_check_value_is_short(self, tmp_path):
+        """Long enough to notice a new secret, too short to confirm a guessed one."""
+        (tmp_path / "a.py").write_text(f'k = "{aws_key_id()}"\n')
+        result = scan(tmp_path)
+        assert len(result["findings"][0]["metadata"]["secret_check"]) == 3
+        assert "identity" not in json.dumps(result)
+
+    def test_hashes_and_public_keys_are_no_secrets(self, tmp_path):
+        """The RECORD file of every installed Python package has such lines."""
+        value = rnd(ALNUM + "-_", 43, 5)
+        (tmp_path / "RECORD").write_text(f"a/b.py,sha256={value},120\n")
+        (tmp_path / "id.pub").write_text(f"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA{value} a@b\n")
+        assert scan(tmp_path)["findings"] == []
+
+    @pytest.mark.parametrize(
+        "name, text",
+        [
+            ("a.properties", "url=jdbc:mysql://db/app?user=app&password={}"),
+            ("wp-config.php", "define( 'DB_PASSWORD', '{}' );"),
+            ("web.config", '<add key="SmtpPassword" value="{}" />'),
+            ("a.sh", "curl -u admin:{} https://backup.test"),
+        ],
+    )
+    def test_passwords_in_other_formats(self, tmp_path, name, text):
+        (tmp_path / name).write_text(text.format(PASSWORD) + "\n")
+        result = scan(tmp_path)
+        assert len(result["findings"]) == 1
+        assert PASSWORD not in json.dumps(result)
+        (tmp_path / name).write_text(text.format("${PASSWORD}") + "\n")
+        assert scan(tmp_path)["findings"] == []

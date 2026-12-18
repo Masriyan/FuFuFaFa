@@ -5,52 +5,105 @@ Nodes are users and roles, plus the pseudo node ADMIN. An edge says "this identi
 can become that one". A path from a normal identity to an administrator is a
 privilege escalation path.
 
-This is a model, not the AWS policy engine. Conditions are not evaluated: an allow
-with a condition gives a "conditional" edge, a deny with a condition is ignored.
-Service control policies, session policies and resource policies are not read.
+Evaluated: identity policies including groups, explicit deny, permissions boundaries,
+service control policies when they could be read, trust policies, policy variables,
+and conditions on keys that follow from the policies. An answer that depends on
+anything else (source address, MFA, tags) is "conditional".
+
+This is a model, not the AWS policy engine. A path is potential until the IAM policy
+simulator has confirmed it, see ``IAMAnalyzer``. Session policies are not part of an
+account's configuration, so they cannot be read.
 """
 
 import json
-import re
 from collections import deque
-from dataclasses import dataclass, field
-from functools import lru_cache
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Optional
 
+from src.scanners.iam_analyzer.conditions import (
+    all3,
+    any3,
+    as_list,
+    evaluate,
+    glob,
+    match_text,
+    unknown_keys,
+)
+
 ADMIN = "ADMIN"
+ALLOW_ALL = {"Effect": "Allow", "Action": "*", "Resource": "*"}
 
-
-def as_list(value: Any) -> list[Any]:
-    """Policy fields hold one value or a list."""
-    return value if isinstance(value, list) else [] if value is None else [value]
-
-
-@lru_cache(maxsize=4096)
-def _glob(pattern: str) -> re.Pattern[str]:
-    # fnmatch is not used: it gives [ ] a meaning that IAM does not.
-    escaped = re.escape(pattern).replace(r"\*", ".*").replace(r"\?", ".")
-    return re.compile(escaped + r"\Z", re.DOTALL)
+Statement = dict[str, Any]
 
 
 def action_matches(pattern: str, action: str) -> bool:
     """IAM action match. Actions ignore case."""
-    return bool(_glob(pattern.lower()).match(action.lower()))
+    return bool(glob(pattern.lower()).match(action.lower()))
 
 
 def resource_matches(pattern: str, resource: str) -> bool:
     """IAM resource match. ARNs are case-sensitive."""
-    return bool(_glob(pattern).match(resource))
+    return bool(glob(pattern).match(resource))
 
 
-def _covers(statement: dict[str, Any], action: str, resource: str) -> bool:
+def covers_action(statement: Statement, action: str) -> bool:
+    """Does the Action or NotAction element include this action?"""
     if "NotAction" in statement:
-        if any(action_matches(a, action) for a in as_list(statement["NotAction"])):
-            return False
-    elif not any(action_matches(a, action) for a in as_list(statement.get("Action"))):
-        return False
+        return not any(action_matches(str(a), action) for a in as_list(statement["NotAction"]))
+    return any(action_matches(str(a), action) for a in as_list(statement.get("Action")))
+
+
+def _covers_resource(
+    statement: Statement, resource: str, context: dict[str, str]
+) -> Optional[bool]:
     if "NotResource" in statement:
-        return not any(resource_matches(r, resource) for r in as_list(statement["NotResource"]))
-    return any(resource_matches(r, resource) for r in as_list(statement.get("Resource")))
+        answer = any3(
+            [match_text(str(r), resource, context) for r in as_list(statement["NotResource"])]
+        )
+        return None if answer is None else not answer
+    return any3([match_text(str(r), resource, context) for r in as_list(statement.get("Resource"))])
+
+
+def decide(
+    statements: Iterable[Statement],
+    action: str,
+    resource: str,
+    context: dict[str, str],
+    trust_unknown_deny: bool = False,
+) -> Optional[str]:
+    """
+    Evaluate one policy layer. Returns "yes", "conditional" or None for denied.
+
+    ``trust_unknown_deny`` ignores a deny that may or may not apply.
+    """
+    answer, doubt = None, False
+    for statement in statements:
+        if not covers_action(statement, action):
+            continue
+        applies = all3(
+            [
+                _covers_resource(statement, resource, context),
+                evaluate(statement.get("Condition"), context),
+            ]
+        )
+        if applies is False:
+            continue
+        if statement.get("Effect") == "Deny":
+            if applies:
+                return None
+            doubt = True
+        elif statement.get("Effect") == "Allow" and answer != "yes":
+            answer = "yes" if applies else "conditional"
+    return "conditional" if answer == "yes" and doubt and not trust_unknown_deny else answer
+
+
+def combine(answers: Iterable[Optional[str]]) -> Optional[str]:
+    """Every layer must allow."""
+    items = list(answers)
+    if None in items:
+        return None
+    return "conditional" if "conditional" in items else "yes"
 
 
 @dataclass
@@ -60,43 +113,95 @@ class Principal:
     arn: str
     name: str
     kind: str  # "user" or "role"
-    statements: list[dict[str, Any]] = field(default_factory=list)
-    boundary: Optional[list[dict[str, Any]]] = None
-    trust: list[dict[str, Any]] = field(default_factory=list)
+    statements: list[Statement] = field(default_factory=list)
+    boundary: Optional[list[Statement]] = None
+    trust: list[Statement] = field(default_factory=list)
     groups: list[str] = field(default_factory=list)  # group ARNs
     managed_policies: list[str] = field(default_factory=list)  # customer managed, by ARN
+    # Service control policies: one list of statements per level of the organization
+    scps: list[list[Statement]] = field(default_factory=list)
 
-    def allows(self, action: str, resource: str) -> Optional[str]:
-        """Return "yes", "conditional" or None."""
-        answers = [self._evaluate(self.statements, action, resource)]
+    def __post_init__(self) -> None:
+        self.account = self.arn.split(":")[4] if self.arn.count(":") >= 5 else ""
+        self.partition = self.arn.split(":")[1] if self.arn.count(":") >= 5 else "aws"
+        self.context = {
+            "aws:principalarn": self.arn,
+            "aws:principalaccount": self.account,
+            "aws:principaltype": "User" if self.kind == "user" else "AssumedRole",
+            "aws:principalisawsservice": "false",
+            "aws:resourceaccount": self.account,
+            "aws:securetransport": "true",  # the caller decides this, so it is no obstacle
+        }
+        if self.kind == "user":
+            self.context["aws:username"] = self.name
+        self._possible: dict[str, bool] = {}
+
+    def allows(self, action: str, resource: str, **context: str) -> Optional[str]:
+        """Return "yes", "conditional" or None. ``context`` adds condition keys."""
+        return self._layers(action, resource, {**self.context, **context}, False)
+
+    def _layers(
+        self, action: str, resource: str, context: dict[str, str], trusting: bool
+    ) -> Optional[str]:
+        layers = [self.statements, *self.scps]
         if self.boundary is not None:
-            answers.append(self._evaluate(self.boundary, action, resource))
-        if None in answers:
-            return None
-        return "conditional" if "conditional" in answers else "yes"
+            layers.append(self.boundary)
+        answers = []
+        for layer in layers:
+            answers.append(decide(layer, action, resource, context, trusting))
+            if answers[-1] is None:
+                return None
+        return combine(answers)
 
-    @staticmethod
-    def _evaluate(statements: list[dict[str, Any]], action: str, resource: str) -> Optional[str]:
-        answer = None
-        for statement in statements:
-            if not _covers(statement, action, resource):
-                continue
-            conditional = bool(statement.get("Condition"))
-            if statement.get("Effect") == "Deny":
-                if not conditional:
-                    return None
-            elif answer != "yes":
-                answer = "conditional" if conditional else "yes"
-        return answer
+    def accepts_grant(self, action: str, resource: str) -> Optional[str]:
+        """
+        Can a trust policy that names this identity give it the action on its own?
+
+        Explicit denies and service control policies still apply. A permissions boundary
+        limits such a grant for roles, but not for users.
+        """
+        layers = [[ALLOW_ALL, *self.statements], *self.scps]
+        if self.boundary is not None:
+            layers.append(self.boundary if self.kind == "role" else [ALLOW_ALL, *self.boundary])
+        return combine(decide(layer, action, resource, self.context) for layer in layers)
+
+    def may_use(self, action: str) -> bool:
+        """False when no statement can ever allow the action. Cheap, and cached."""
+        if action not in self._possible:
+            self._possible[action] = any(
+                s.get("Effect") == "Allow" and covers_action(s, action) for s in self.statements
+            )
+        return self._possible[action]
 
     @property
     def is_admin(self) -> bool:
-        """True for unrestricted access. The probe names exist in no real policy."""
-        return (
-            self.allows("fufufafa:Probe", "arn:aws:fufufafa:::probe") == "yes"
-            and self.allows("iam:CreatePolicyVersion", "arn:aws:iam::000000000000:policy/probe")
-            == "yes"
+        """
+        True for unrestricted access. The probe names exist in no real policy.
+
+        A deny that depends on the request, such as "deny without MFA", does not make an
+        administrator harmless, so it is ignored here.
+        """
+        probes = (
+            ("fufufafa:Probe", "arn:aws:fufufafa:::probe"),
+            ("iam:CreatePolicyVersion", "arn:aws:iam::000000000000:policy/probe"),
         )
+        return all(self._layers(a, r, self.context, True) == "yes" for a, r in probes)
+
+    def with_statements(self, *extra: Statement) -> "Principal":
+        """The same identity with more permissions."""
+        return replace(self, statements=[*self.statements, *extra])
+
+
+@dataclass(frozen=True)
+class Check:
+    """One permission that an edge needs: the evidence for it."""
+
+    principal: str
+    action: str
+    resource: str
+    answer: str  # "yes" or "conditional"
+    basis: str = "identity policy"  # or "trust policy"
+    context: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -107,6 +212,7 @@ class Edge:
     target: str
     method: str
     conditional: bool
+    checks: tuple[Check, ...] = ()
 
 
 # Passing a role to a service runs code or templates with that role.
@@ -117,6 +223,16 @@ PASS_ROLE_METHODS = {
     "codebuild.amazonaws.com": ["codebuild:CreateProject", "codebuild:StartBuild"],
     "ecs-tasks.amazonaws.com": ["ecs:RegisterTaskDefinition", "ecs:RunTask"],
     "glue.amazonaws.com": ["glue:CreateJob", "glue:StartJobRun"],
+    "datapipeline.amazonaws.com": [
+        "datapipeline:CreatePipeline",
+        "datapipeline:PutPipelineDefinition",
+        "datapipeline:ActivatePipeline",
+    ],
+    "bedrock-agentcore.amazonaws.com": [
+        "bedrock-agentcore:CreateCodeInterpreter",
+        "bedrock-agentcore:StartCodeInterpreterSession",
+        "bedrock-agentcore:InvokeCodeInterpreter",
+    ],
     "sagemaker.amazonaws.com": [
         "sagemaker:CreateNotebookInstance",
         "sagemaker:CreatePresignedNotebookInstanceUrl",
@@ -133,128 +249,294 @@ USER_TAKEOVER = {
 class IAMGraph:
     """Builds the edges and finds escalation paths."""
 
-    def __init__(self, principals: list[Principal], account_id: str):
+    def __init__(
+        self,
+        principals: list[Principal],
+        account_id: str,
+        groups: Optional[dict[str, list[Statement]]] = None,
+        policy_versions: Optional[dict[str, list[list[Statement]]]] = None,
+    ):
+        """
+        Args:
+            principals: Users and roles
+            account_id: The account they belong to
+            groups: Statements of every group, by ARN
+            policy_versions: Statements of the versions that are not the default, by policy ARN
+        """
         self.principals = {p.arn: p for p in principals}
         self.account_id = account_id
+        self.groups = groups or {}
+        self.policy_versions = policy_versions or {}
         self.admins = {p.arn for p in principals if p.is_admin}
+        self.rejected: set[Edge] = set()
+        self._open_roles, self._named_by = self._index_trust()
         self.edges: dict[str, list[Edge]] = {}
         for principal in principals:
             if principal.arn not in self.admins:
                 self.edges[principal.arn] = self._edges_from(principal)
 
-    def _edges_from(self, p: Principal) -> list[Edge]:
-        edges: list[Edge] = []
+    def _index_trust(self) -> tuple[list[Principal], dict[str, list[Principal]]]:
+        """Roles that anyone may assume, and roles by the identity that they name."""
+        everyone: list[Principal] = []
+        named: dict[str, list[Principal]] = {}
+        for role in self.principals.values():
+            for statement in role.trust:
+                if statement.get("Effect") != "Allow":
+                    continue
+                names = _trusted_names(statement)
+                if "NotPrincipal" in statement or "*" in names:
+                    everyone.append(role)
+                for name in names:
+                    named.setdefault(name, []).append(role)
+        return everyone, named
 
-        def add(target: str, method: str, *answers: Optional[str]) -> None:
-            if None not in answers and target != p.arn:
-                edges.append(Edge(p.arn, target, method, "conditional" in answers))
+    def _targets(self, p: Principal, action: str) -> list[Principal]:
+        """Identities that the resources of the allow statements can include."""
+        if not p.may_use(action):
+            return []
+        found: dict[str, Principal] = {}
+        for statement in p.statements:
+            if statement.get("Effect") != "Allow" or not covers_action(statement, action):
+                continue
+            for pattern in as_list(statement.get("Resource")) or ["*"]:
+                if pattern == "*" or "NotResource" in statement:
+                    return list(self.principals.values())
+                if pattern in self.principals:
+                    found[pattern] = self.principals[pattern]
+                elif any(c in str(pattern) for c in "*?$"):
+                    for arn, target in self.principals.items():
+                        if arn not in found and (
+                            match_text(str(pattern), arn, p.context) is not False
+                        ):
+                            found[arn] = target
+        return list(found.values())
+
+    def _edges_from(self, p: Principal) -> list[Edge]:
+        edges: dict[tuple[str, str], Edge] = {}
+
+        def check(action: str, resource: str, **context: str) -> Optional[Check]:
+            answer = p.allows(action, resource, **context) if p.may_use(action) else None
+            extra = tuple(sorted(context.items()))
+            return Check(p.arn, action, resource, answer, context=extra) if answer else None
+
+        def add(target: str, method: str, *checks: Optional[Check]) -> None:
+            needed = tuple(c for c in checks if c is not None)
+            if len(needed) == len(checks) and target != p.arn:
+                conditional = any(c.answer == "conditional" for c in needed)
+                known = edges.get((target, method))
+                if known is None or (known.conditional and not conditional):
+                    edges[target, method] = Edge(p.arn, target, method, conditional, needed)
 
         # Change its own permissions
-        own = "User" if p.kind == "user" else "Role"
+        own = p.kind.title()
         for action in (f"iam:Attach{own}Policy", f"iam:Put{own}Policy"):
-            add(ADMIN, f"{action} on itself", p.allows(action, p.arn))
+            self._add_admin(add, check, p, f"{action} on itself", check(action, p.arn))
         for group in p.groups:
             for action in ("iam:AttachGroupPolicy", "iam:PutGroupPolicy"):
-                add(ADMIN, f"{action} on its own group", p.allows(action, group))
+                self._add_admin(add, check, p, f"{action} on its own group", check(action, group))
         for policy in p.managed_policies:
-            add(
-                ADMIN,
-                "iam:CreatePolicyVersion on a policy it uses",
-                p.allows("iam:CreatePolicyVersion", policy),
-            )
+            method = "iam:CreatePolicyVersion on a policy it uses"
+            self._add_admin(add, check, p, method, check("iam:CreatePolicyVersion", policy))
+            for version in self.policy_versions.get(policy, []):
+                if p.with_statements(*version).is_admin:
+                    method = "iam:SetDefaultPolicyVersion back to a version with full access"
+                    add(ADMIN, method, check("iam:SetDefaultPolicyVersion", policy))
+        if p.kind == "user" and p.may_use("iam:AddUserToGroup"):
+            for group, statements in self.groups.items():
+                if group not in p.groups and self._leads_to_admin(p, group, statements):
+                    name = group.rsplit("/", 1)[-1]
+                    add(
+                        ADMIN,
+                        f"iam:AddUserToGroup: join the group {name}",
+                        check("iam:AddUserToGroup", group),
+                    )
 
-        for target in self.principals.values():
-            if target.arn == p.arn:
-                continue
-            if target.kind == "user":
-                for action, text in USER_TAKEOVER.items():
-                    add(target.arn, f"{action}: {text}", p.allows(action, target.arn))
-                continue
-            add(target.arn, "sts:AssumeRole", self._can_assume(p, target))
-            add(
-                target.arn,
-                "iam:UpdateAssumeRolePolicy, then sts:AssumeRole",
-                p.allows("iam:UpdateAssumeRolePolicy", target.arn),
+        # Take over users
+        for action, text in USER_TAKEOVER.items():
+            for target in self._targets(p, action):
+                if target.kind == "user" and target is not p:
+                    add(target.arn, f"{action}: {text}", check(action, target.arn))
+
+        # Become a role
+        assumable: dict[str, Check] = {}
+        candidates = {
+            r.arn: r
+            for r in (
+                *self._targets(p, "sts:AssumeRole"),
+                *self._open_roles,
+                *self._named_by.get(p.arn, []),
             )
-            passes = p.allows("iam:PassRole", target.arn)
-            if passes:
-                for service, actions in PASS_ROLE_METHODS.items():
-                    if self._trusts_service(target, service):
-                        answers = [self._allows_somewhere(p, a) for a in actions]
-                        add(
-                            target.arn,
-                            f"iam:PassRole with {' and '.join(actions)}",
-                            passes,
-                            *answers,
-                        )
-        return edges
+            if r.kind == "role" and r is not p
+        }
+        for role in candidates.values():
+            assume = self._can_assume(p, role)
+            if assume:
+                assumable[role.arn] = assume
+                add(role.arn, "sts:AssumeRole", assume)
+        for role in self._targets(p, "iam:UpdateAssumeRolePolicy"):
+            grant = p.accepts_grant("sts:AssumeRole", role.arn)
+            if role.kind == "role" and role is not p and grant:
+                trust = Check(p.arn, "sts:AssumeRole", role.arn, grant, "trust policy")
+                update = check("iam:UpdateAssumeRolePolicy", role.arn)
+                add(role.arn, "iam:UpdateAssumeRolePolicy, then sts:AssumeRole", update, trust)
+                if update:
+                    assumable.setdefault(role.arn, update)
+
+        # Give more permissions to a role that it can become
+        for arn, assume in assumable.items():
+            role = self.principals[arn]
+            if arn in self.admins or not role.with_statements(ALLOW_ALL).is_admin:
+                continue
+            for action in ("iam:AttachRolePolicy", "iam:PutRolePolicy"):
+                method = f"{action} on the role {role.name}, then use the role"
+                add(ADMIN, method, check(action, arn), assume)
+            for policy in role.managed_policies:
+                method = f"iam:CreatePolicyVersion on a policy of the role {role.name}"
+                add(ADMIN, method, check("iam:CreatePolicyVersion", policy), assume)
+
+        # Pass a role to a service and control what runs there
+        for role in self._targets(p, "iam:PassRole"):
+            if role.kind != "role" or role is p:
+                continue
+            for service, actions in PASS_ROLE_METHODS.items():
+                trusted = self._trusts_service(role, service)
+                if not trusted:
+                    continue
+                add(
+                    role.arn,
+                    f"iam:PassRole with {' and '.join(actions)}",
+                    check("iam:PassRole", role.arn, **{"iam:passedtoservice": service}),
+                    Check(role.arn, "sts:AssumeRole", service, trusted, "trust policy"),
+                    *(self._allows_somewhere(p, a) for a in actions),
+                )
+        return list(edges.values())
 
     @staticmethod
-    def _allows_somewhere(p: Principal, action: str) -> Optional[str]:
+    def _add_admin(
+        add: Callable[..., None],
+        check: Callable[..., Optional[Check]],
+        p: Principal,
+        method: str,
+        first: Optional[Check],
+    ) -> None:
+        """Add an edge to ADMIN, unless a permissions boundary or an SCP stands in the way."""
+        if first is None:
+            return
+        if p.with_statements(ALLOW_ALL).is_admin:
+            add(ADMIN, method, first)
+        elif p.boundary is not None:
+            free = replace(p, boundary=None, statements=[*p.statements, ALLOW_ALL])
+            if free.is_admin:
+                action = f"iam:Delete{p.kind.title()}PermissionsBoundary"
+                add(ADMIN, f"{method}, and {action}", first, check(action, p.arn))
+
+    def _leads_to_admin(self, p: Principal, group: str, statements: list[Statement]) -> bool:
+        member = p.with_statements(*statements)
+        if member.is_admin:
+            return True
+        raised = member.with_statements(ALLOW_ALL).is_admin
+        return raised and any(
+            member.allows(action, resource) == "yes"
+            for resource, actions in (
+                (p.arn, ("iam:AttachUserPolicy", "iam:PutUserPolicy")),
+                (group, ("iam:AttachGroupPolicy", "iam:PutGroupPolicy")),
+            )
+            for action in actions
+        )
+
+    @staticmethod
+    def _allows_somewhere(p: Principal, action: str) -> Optional[Check]:
         """Service resources are unknown, so any resource named by the policy counts."""
         best = None
         for statement in p.statements:
-            if statement.get("Effect") != "Allow":
+            if statement.get("Effect") != "Allow" or not covers_action(statement, action):
                 continue
             for resource in as_list(statement.get("Resource")) or ["*"]:
-                answer = p.allows(action, resource.replace("*", "x"))
+                answer = p.allows(action, str(resource).replace("*", "x"))
                 if answer == "yes":
-                    return answer
-                best = best or answer
+                    return Check(p.arn, action, str(resource), answer)
+                if answer and best is None:
+                    best = Check(p.arn, action, str(resource), answer)
         return best
 
-    def _can_assume(self, p: Principal, role: Principal) -> Optional[str]:
-        best = None
-        root = {f"arn:aws:iam::{self.account_id}:root", self.account_id}
+    def _can_assume(self, p: Principal, role: Principal) -> Optional[Check]:
+        """Both sides must agree, except that a role may name the identity directly."""
+        allowed: list[tuple[str, str]] = []
+        doubt = False
         for statement in role.trust:
-            if statement.get("Effect") != "Allow" or not any(
-                action_matches(a, "sts:AssumeRole") for a in as_list(statement.get("Action"))
-            ):
+            if not covers_action(statement, "sts:AssumeRole"):
                 continue
-            principal = statement.get("Principal")
-            names = (
-                ["*"]
-                if principal == "*"
-                else as_list(principal.get("AWS")) if isinstance(principal, dict) else []
-            )
-            identity = p.allows("sts:AssumeRole", role.arn)
-            if p.arn in names or "*" in names:
-                # Named in the trust policy: in the same account this is enough.
-                denied = identity is None and any(
-                    s.get("Effect") == "Deny"
-                    and not s.get("Condition")
-                    and _covers(s, "sts:AssumeRole", role.arn)
-                    for s in p.statements
+            how = self._trusted_as(p, statement)
+            applies = evaluate(statement.get("Condition"), p.context) if how else False
+            if applies is False:
+                continue
+            if statement.get("Effect") == "Deny":
+                if applies:
+                    return None
+                doubt = True
+            elif statement.get("Effect") == "Allow":
+                direct = how == "direct"
+                answer = (
+                    p.accepts_grant("sts:AssumeRole", role.arn)
+                    if direct
+                    else p.allows("sts:AssumeRole", role.arn)
                 )
-                answer = None if denied else "yes"
-            elif root & set(names):
-                answer = identity
-            else:
-                continue
-            if answer and statement.get("Condition"):
-                answer = "conditional"
-            if answer == "yes":
-                return answer
-            best = best or answer
-        return best
+                if answer:
+                    basis = "trust policy" if direct else "identity policy"
+                    allowed.append(("yes" if applies and answer == "yes" else "conditional", basis))
+        if not allowed:
+            return None
+        answer, basis = max(allowed)  # "yes" sorts after "conditional"
+        if doubt:
+            answer = "conditional"
+        return Check(p.arn, "sts:AssumeRole", role.arn, answer, basis)
+
+    def _trusted_as(self, p: Principal, statement: Statement) -> Optional[str]:
+        """ "direct" when the statement names the identity, "account" for the whole account."""
+        root = {f"arn:{p.partition}:iam::{self.account_id}:root", self.account_id}
+        if "NotPrincipal" in statement:
+            excluded = set(_names(statement["NotPrincipal"]))
+            return None if excluded & {p.arn, *root} else "direct"
+        names = set(_trusted_names(statement))
+        session = f"arn:{p.partition}:sts::{p.account}:assumed-role/{p.name}/"
+        if names & {"*", p.arn} or (p.kind == "role" and any(n.startswith(session) for n in names)):
+            return "direct"
+        return "account" if names & root else None
 
     @staticmethod
-    def _trusts_service(role: Principal, service: str) -> bool:
-        return any(
-            s.get("Effect") == "Allow"
-            and isinstance(s.get("Principal"), dict)
-            and service in as_list(s["Principal"].get("Service"))
-            for s in role.trust
-        )
+    def _trusts_service(role: Principal, service: str) -> Optional[str]:
+        """Does the trust policy let the service use the role?"""
+        context = {"aws:sourceaccount": role.account}
+        best = None
+        for statement in role.trust:
+            principal = statement.get("Principal")
+            if statement.get("Effect") != "Allow" or not isinstance(principal, dict):
+                continue
+            if service not in as_list(principal.get("Service")):
+                continue
+            applies = evaluate(statement.get("Condition"), context)
+            if applies:
+                return "yes"
+            if applies is None:
+                best = "conditional"
+        return best
+
+    def unresolved(self) -> set[str]:
+        """Condition keys in the policies whose value is not known."""
+        return {
+            key
+            for p in self.principals.values()
+            for s in (*p.statements, *(p.boundary or []), *p.trust)
+            for key in unknown_keys(s.get("Condition"), p.context)
+        }
 
     def find_paths(self) -> list[list[Edge]]:
         """Shortest path to an administrator for each identity, unconditional first."""
-        paths = []
-        for start in self.edges:
-            path = self._search(start, False) or self._search(start, True)
-            if path:
-                paths.append(path)
-        return paths
+        return [path for path in map(self.find_path, self.edges) if path]
+
+    def find_path(self, start: str) -> Optional[list[Edge]]:
+        """Shortest path from one identity. Edges in ``rejected`` are not used."""
+        return self._search(start, False) or self._search(start, True)
 
     def _search(self, start: str, conditional: bool) -> Optional[list[Edge]]:
         queue: deque[str] = deque([start])
@@ -269,7 +551,11 @@ class IAMGraph:
                     edge = came_from[edge.source]
                 return path[::-1]
             for edge in self.edges.get(node, []):
-                if edge.target not in came_from and (conditional or not edge.conditional):
+                if (
+                    edge.target not in came_from
+                    and (conditional or not edge.conditional)
+                    and edge not in self.rejected
+                ):
                     came_from[edge.target] = edge
                     queue.append(edge.target)
         return None
@@ -289,7 +575,9 @@ class IAMGraph:
             )
         ids = {n["arn"]: f"n{i}" for i, n in enumerate(nodes)}
         if fmt == "json":
-            return json.dumps({"nodes": nodes, "edges": [vars(e) for e in edges]}, indent=2) + "\n"
+            return (
+                json.dumps({"nodes": nodes, "edges": [asdict(e) for e in edges]}, indent=2) + "\n"
+            )
         if fmt == "dot":
             lines = ["digraph iam {", "  rankdir=LR;", "  node [shape=box];"]
             for n in nodes:
@@ -333,3 +621,14 @@ class IAMGraph:
 
 def _quote(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
+
+
+def _names(principal: Any) -> list[str]:
+    """Names in the AWS part of a Principal element."""
+    if principal == "*":
+        return ["*"]
+    return [str(n) for n in as_list(principal.get("AWS"))] if isinstance(principal, dict) else []
+
+
+def _trusted_names(statement: Statement) -> list[str]:
+    return _names(statement.get("Principal"))

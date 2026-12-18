@@ -5,14 +5,17 @@ Environment variables can be loaded from a .env file or set directly.
 All settings use the FUFUFAFA_ prefix.
 """
 
+import os
 from functools import lru_cache
 from typing import Optional
 from urllib.parse import quote
 
+from dotenv import dotenv_values
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from src import __version__
+from src.core.exceptions import ConfigurationError
 
 
 class Settings(BaseSettings):
@@ -35,7 +38,7 @@ class Settings(BaseSettings):
     postgres_host: str = "localhost"
     postgres_port: int = 5432
     postgres_user: str = "fufufafa"
-    postgres_password: str = "fufufafa_secret"
+    postgres_password: str = ""  # set FUFUFAFA_POSTGRES_PASSWORD
     postgres_db: str = "fufufafa"
     # Full SQLAlchemy async URL. Overrides the postgres_* values when set.
     database_url: Optional[str] = None
@@ -86,6 +89,7 @@ class Settings(BaseSettings):
     aws_session_token: Optional[str] = None
     aws_region: str = "us-east-1"
     aws_assume_role_arn: Optional[str] = None
+    aws_external_id: Optional[str] = None  # for aws_assume_role_arn
 
     # Scanning Configuration
     max_concurrent_scans: int = Field(default=5, ge=1, le=50)  # parallel AWS region workers
@@ -98,6 +102,7 @@ class Settings(BaseSettings):
     secret_max_commits: int = Field(default=1000, ge=1, le=1000000)
     secret_rules_path: Optional[str] = None  # extra rule file or directory
     git_token: Optional[str] = None  # used to clone private https repositories
+    git_token_host: str = "github.com"  # the only host that gets the token
 
     # IaC Scanner Configuration
     iac_skip_checks: list[str] = Field(default_factory=list)
@@ -141,5 +146,19 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    """Get cached settings instance."""
-    return Settings()
+    """
+    Get cached settings instance.
+
+    FUFUFAFA_ENV_FILE names another file than ``.env``, or no file when it is empty.
+    """
+    name = os.environ.get("FUFUFAFA_ENV_FILE", ".env")
+    if name and name != ".env" and not os.path.isfile(name):
+        raise ConfigurationError(f"FUFUFAFA_ENV_FILE does not exist: {name}")
+    # The current directory may be a project from somebody else. Its .env must not be
+    # able to run code, and Checkov runs the Python files in this directory.
+    unsafe = "FUFUFAFA_IAC_CUSTOM_RULES_PATH"
+    if name and unsafe in {k.upper() for k in dotenv_values(name)}:
+        raise ConfigurationError(
+            f"{unsafe} runs code, so it is not read from {name}. Set it in the environment"
+        )
+    return Settings(_env_file=name or None)  # type: ignore[call-arg]

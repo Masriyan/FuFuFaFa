@@ -24,6 +24,7 @@ from src.core.exceptions import FuFuFaFaError, ScanError
 from src.core.logger import ScanLogger
 from src.scanners.base import BaseScanner, Finding, Severity
 from src.scanners.secrets.detector import is_placeholder
+from src.utils.process import run_tool
 
 SKIPPED_DIRS = {".git", "node_modules", ".venv", "venv", "site-packages", ".terraform"}
 IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,510}\Z")
@@ -104,8 +105,9 @@ class ContainerScanner(BaseScanner):
     """Scans images, Dockerfiles and Kubernetes manifests."""
 
     scanner_type = "container"
+    default_confidence = 0.9  # a static check does not know the deployed state
 
-    def __init__(self, trivy_severity: str = "CRITICAL,HIGH,MEDIUM"):
+    def __init__(self, trivy_severity: str = "CRITICAL,HIGH,MEDIUM,UNKNOWN"):
         """``trivy_severity``: severities that Trivy reports for images."""
         super().__init__()
         self.trivy_severity = trivy_severity
@@ -140,14 +142,20 @@ class ContainerScanner(BaseScanner):
             raise ScanError(f"Container scan failed: {type(e).__name__}: {e}") from e
         if not any(self._stats.values()):
             self.add_error("container", "No Dockerfile or Kubernetes manifest was found")
-        result = self.create_result(
-            target=target, started_at=started_at, metadata=dict(self._stats)
-        )
+        result = self.create_result(target=target, started_at=started_at, metadata=self._metadata())
         self._log.end(result.total_findings, len(result.errors))
         return result.to_dict()
 
+    def _metadata(self) -> dict[str, Any]:
+        if not self._stats["images_scanned"]:
+            return dict(self._stats)
+        return {**self._stats, "severities_included": self.trivy_severity.split(",")}
+
     def _scan_directory(self, root: Path) -> None:
-        for folder, dirs, names in os.walk(root):
+        def failed(error: OSError) -> None:
+            self.add_error("container", f"Directory not readable: {error.strerror}")
+
+        for folder, dirs, names in os.walk(root, onerror=failed):
             dirs[:] = sorted(d for d in dirs if d not in SKIPPED_DIRS)
             for name in sorted(names):
                 path = Path(folder) / name
@@ -176,7 +184,12 @@ class ContainerScanner(BaseScanner):
             self._stats["dockerfiles_scanned"] += 1
             self._check_dockerfile(text, shown)
             return True
-        return self._check_manifest(text, shown)
+        try:
+            return self._check_manifest(text, shown)
+        except (TypeError, AttributeError, ValueError) as e:
+            # One malformed file must not stop the scan of the others.
+            self.add_error("container", f"A manifest has an invalid structure: {type(e).__name__}")
+            return True
 
     def _add(
         self,
@@ -262,7 +275,9 @@ class ContainerScanner(BaseScanner):
                     )
             elif item.name == "RUN":
                 if re.search(
-                    r"\b(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:/\S+/)?(?:ba|z|da|a)?sh\b",
+                    r"\b(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:/\S+/)?(?:ba|z|da|a)?sh\b"
+                    r"|\b(?:ba|z)sh\s+<\(\s*(?:curl|wget)\b"
+                    r"|\b(?:ba|z|da|a)?sh\s+-c\s+[\x22\x27]?\$\(\s*(?:curl|wget)\b",
                     item.value,
                 ):
                     self._add(
@@ -518,7 +533,7 @@ class ContainerScanner(BaseScanner):
         if not trivy:
             raise ScanError("Trivy is needed to scan images: https://trivy.dev")
         try:
-            run = subprocess.run(
+            run = run_tool(
                 [
                     trivy,
                     "image",
@@ -531,12 +546,7 @@ class ContainerScanner(BaseScanner):
                     self.trivy_severity,
                     image,
                 ],
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                encoding="utf-8",
-                errors="replace",
-                stdin=subprocess.DEVNULL,
+                self.timeout,
             )
         except subprocess.TimeoutExpired:
             raise ScanError(f"Trivy did not finish within {self.timeout} seconds") from None
@@ -552,6 +562,28 @@ class ContainerScanner(BaseScanner):
 
     def process_trivy(self, report: dict[str, Any], image: str) -> None:
         """Convert a Trivy JSON report. Trivy writes null for empty lists."""
+        schema = report.get("SchemaVersion", 2)
+        if schema != 2:
+            raise ScanError(f"This Trivy version writes report format {schema}, 2 is supported")
+        if not report.get("Results"):
+            # Nothing was recognised, so there was nothing to check.
+            self.add_error("container", "Trivy found no packages that it can check in the image")
+        system = _dict(_dict(report.get("Metadata")).get("OS"))
+        if system.get("EOSL"):
+            name = f"{system.get('Family')} {system.get('Name')}"
+            self.add_finding(
+                Finding(
+                    rule_id="IMAGE-OS-END-OF-LIFE",
+                    severity=Severity.MEDIUM,
+                    title="Operating System Is No Longer Supported",
+                    description=f"The image uses {name}, which gets no security updates. "
+                    "New vulnerabilities are not published for it, so this list is not complete",
+                    resource_id=image,
+                    resource_type="Container::Image",
+                    suggestion="Move to a supported base image",
+                    evidence=[{"source": "trivy", "resource": image, "observed": system}],
+                )
+            )
         for result in report.get("Results") or []:
             for vuln in result.get("Vulnerabilities") or []:
                 try:
@@ -567,6 +599,19 @@ class ContainerScanner(BaseScanner):
                         description=(vuln.get("Description") or "No description available")[:500],
                         resource_id=image,
                         resource_type="Container::Image",
+                        category="vulnerability",
+                        references=[vuln["PrimaryURL"]] if vuln.get("PrimaryURL") else [],
+                        evidence=[
+                            {
+                                "source": "trivy",
+                                "resource": result.get("Target"),
+                                "observed": {
+                                    "package": package,
+                                    "installed_version": vuln.get("InstalledVersion"),
+                                },
+                            }
+                        ],
+                        identity=str(vuln.get("InstalledVersion")),
                         suggestion=(
                             f"Upgrade {package} to {fixed}"
                             if fixed

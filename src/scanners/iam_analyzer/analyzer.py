@@ -3,9 +3,14 @@ IAM permission analyzer.
 
 Reads all users, groups, roles and policies in one paginated call, then looks for
 overly broad policies, risky trust relationships, escalation paths and unused roles.
+
+An escalation path is "potential" when only this model has found it. With
+``validate=True`` each step is also checked with the IAM policy simulator, which is
+read-only: steps that it denies are dropped, and the others are marked as confirmed.
 """
 
 import asyncio
+import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -14,7 +19,15 @@ from botocore.exceptions import BotoCoreError, ClientError
 from src.core.exceptions import AWSError, FuFuFaFaError, IAMAnalysisError
 from src.core.logger import ScanLogger
 from src.scanners.base import BaseScanner, Finding, Severity
-from src.scanners.iam_analyzer.graph import ADMIN, IAMGraph, Principal, action_matches, as_list
+from src.scanners.iam_analyzer.conditions import as_list
+from src.scanners.iam_analyzer.graph import (
+    ADMIN,
+    Check,
+    Edge,
+    IAMGraph,
+    Principal,
+    action_matches,
+)
 from src.utils.aws_boto_helper import AWSClient
 
 UNUSED_DAYS = 90
@@ -47,6 +60,7 @@ class IAMAnalyzer(BaseScanner):
     """Analyzes IAM entities and policies."""
 
     scanner_type = "iam"
+    category = "identity"
 
     def __init__(
         self,
@@ -54,6 +68,7 @@ class IAMAnalyzer(BaseScanner):
         check_escalation: bool = True,
         check_unused: bool = True,
         aws: Optional[AWSClient] = None,
+        validate: bool = False,
     ):
         """
         Initialize the IAM analyzer.
@@ -63,8 +78,13 @@ class IAMAnalyzer(BaseScanner):
             check_escalation: Search for privilege escalation paths
             check_unused: Report roles that were not used for 90 days
             aws: Client to use instead of a new one
+            validate: Check each escalation step with the IAM policy simulator
         """
         super().__init__()
+        self.validate = validate
+        self.limitations: list[str] = []
+        self._account_id = ""
+        self._simulated: dict[Check, Optional[bool]] = {}
         self.profile = profile
         self.check_escalation = check_escalation
         self.check_unused = check_unused
@@ -95,7 +115,13 @@ class IAMAnalyzer(BaseScanner):
         try:
             account_id = self.aws.get_account_id()
             details = self._fetch()
-            stats = self.analyze_details(details, account_id)
+            scps, scp_status = self._fetch_scps(account_id)
+            stats = self.analyze_details(details, account_id, scps)
+            if scp_status == "not_readable":
+                self.limitations.append(
+                    "Service control policies could not be read. They can only remove "
+                    "permissions, so some findings may not be possible in practice"
+                )
         except FuFuFaFaError:
             raise
         except (ClientError, BotoCoreError) as e:
@@ -105,7 +131,12 @@ class IAMAnalyzer(BaseScanner):
         result = self.create_result(
             target=f"AWS IAM {account_id}",
             started_at=started_at,
-            metadata={"account_id": account_id, **stats},
+            metadata={
+                "account_id": account_id,
+                **stats,
+                "service_control_policies": scp_status,
+                "limitations": self.limitations,
+            },
         )
         self._log.end(result.total_findings, len(result.errors))
         return result.to_dict()
@@ -119,15 +150,65 @@ class IAMAnalyzer(BaseScanner):
                 details[key].extend(page.get(key, []))
         return details
 
+    def _fetch_scps(self, account_id: str) -> tuple[list[list[dict[str, Any]]], str]:
+        """
+        Service control policies from the account up to the root of the organization.
+
+        Only the management account and delegated administrators may read them.
+        Returns one list of statements per level, and a status for the report.
+        """
+        client = self.aws.get_client("organizations")
+        try:
+            organization = client.describe_organization()["Organization"]
+            if organization.get("MasterAccountId") == account_id:
+                return [], "not_applicable_to_management_account"
+            levels, target = [], account_id
+            while True:
+                statements: list[dict[str, Any]] = []
+                for item in self.aws.paginate(
+                    client,
+                    "list_policies_for_target",
+                    "Policies",
+                    TargetId=target,
+                    Filter="SERVICE_CONTROL_POLICY",
+                ):
+                    policy = client.describe_policy(PolicyId=item["Id"])["Policy"]
+                    statements += _statements(json.loads(policy["Content"]))
+                if statements:  # none at all means that SCPs are switched off
+                    levels.append(statements)
+                if target.startswith("r-"):
+                    return levels, "evaluated"
+                target = client.list_parents(ChildId=target)["Parents"][0]["Id"]
+        except (ClientError, BotoCoreError, KeyError, IndexError, ValueError) as e:
+            if isinstance(e, ClientError) and (
+                e.response.get("Error", {}).get("Code") == "AWSOrganizationsNotInUseException"
+            ):
+                return [], "not_in_an_organization"
+            return [], "not_readable"
+
     def analyze_details(
-        self, details: dict[str, list[dict[str, Any]]], account_id: str
+        self,
+        details: dict[str, list[dict[str, Any]]],
+        account_id: str,
+        scps: Optional[list[list[dict[str, Any]]]] = None,
     ) -> dict[str, int]:
-        """Analyze the output of get_account_authorization_details. No network access."""
+        """
+        Analyze the output of get_account_authorization_details.
+
+        No network access, unless ``validate`` is set.
+        """
+        self._account_id = account_id
+        self.limitations = []
         managed: dict[str, list[dict[str, Any]]] = {}
+        other_versions: dict[str, list[list[dict[str, Any]]]] = {}
         for policy in details["Policies"]:
             for version in policy.get("PolicyVersionList", []):
                 if version.get("IsDefaultVersion"):
                     managed[policy["Arn"]] = _statements(version.get("Document"))
+                else:
+                    other_versions.setdefault(policy["Arn"], []).append(
+                        _statements(version.get("Document"))
+                    )
 
         attached_to: dict[str, list[str]] = {}
         policies: dict[str, tuple[str, list[dict[str, Any]]]] = {}
@@ -164,13 +245,16 @@ class IAMAnalyzer(BaseScanner):
                 collect(user, "UserPolicyList", f"user {user['UserName']}"),
                 self._boundary(user, managed),
                 managed_policies=_customer_managed(user),
+                scps=scps or [],
             )
             for name in user.get("GroupList", []):
-                if name in groups:
-                    group, statements = groups[name]
-                    principal.statements = principal.statements + statements
-                    principal.groups.append(group["Arn"])
-                    principal.managed_policies += _customer_managed(group)
+                if name not in groups:
+                    self.add_error("iam", "A group of a user could not be read")
+                    continue
+                group, statements = groups[name]
+                principal.statements = principal.statements + statements
+                principal.groups.append(group["Arn"])
+                principal.managed_policies += _customer_managed(group)
             principals.append(principal)
 
         roles = [
@@ -189,6 +273,7 @@ class IAMAnalyzer(BaseScanner):
                     self._boundary(role, managed),
                     trust,
                     managed_policies=_customer_managed(role),
+                    scps=scps or [],
                 )
             )
             self._check_trust(role, trust, account_id)
@@ -199,7 +284,18 @@ class IAMAnalyzer(BaseScanner):
             self._check_policy(key, name, statements, attached_to[key])
 
         paths = 0
-        self.graph = IAMGraph(principals, account_id)
+        self.graph = IAMGraph(
+            principals,
+            account_id,
+            {group["Arn"]: statements for group, statements in groups.values()},
+            other_versions,
+        )
+        unresolved = sorted(self.graph.unresolved())
+        if unresolved:
+            self.limitations.append(
+                "Conditions on these keys depend on the request and were not decided: "
+                + ", ".join(unresolved)
+            )
         if self.check_escalation:
             paths = self._report_paths(self.graph)
         return {
@@ -232,6 +328,8 @@ class IAMAnalyzer(BaseScanner):
         kind: str,
         arn: str,
         suggestion: str,
+        confidence: float = 1.0,
+        evidence: Optional[list[dict[str, Any]]] = None,
         **metadata: Any,
     ) -> None:
         self.add_finding(
@@ -245,6 +343,10 @@ class IAMAnalyzer(BaseScanner):
                 resource_arn=arn,
                 suggestion=suggestion,
                 metadata=metadata,
+                confidence=confidence,
+                account_id=self._account_id,
+                evidence=evidence
+                or [{"source": "iam:GetAccountAuthorizationDetails", "resource": arn}],
             )
         )
         if severity in (Severity.CRITICAL, Severity.HIGH):
@@ -335,7 +437,7 @@ class IAMAnalyzer(BaseScanner):
             condition = statement.get("Condition")
             mapping = principal if isinstance(principal, dict) else {"AWS": principal}
             names = [str(p) for p in as_list(mapping.get("AWS"))]
-            if "*" in names:
+            if "*" in names or "NotPrincipal" in statement:
                 self._add(
                     "IAM-TRUST-WILDCARD",
                     Severity.MEDIUM if condition else Severity.CRITICAL,
@@ -365,8 +467,7 @@ class IAMAnalyzer(BaseScanner):
                 )
             providers = [str(p) for p in as_list(mapping.get("Federated"))]
             if any("token.actions.githubusercontent.com" in p for p in providers):
-                subjects = _condition_values(condition, "token.actions.githubusercontent.com:sub")
-                if not subjects or any(s in ("*", "repo:*") for s in subjects):
+                if not _limits_github(condition):
                     self._add(
                         "IAM-TRUST-GITHUB-OIDC",
                         Severity.CRITICAL,
@@ -403,35 +504,99 @@ class IAMAnalyzer(BaseScanner):
     # -- escalation --------------------------------------------------------------------
 
     def _report_paths(self, graph: IAMGraph) -> int:
-        paths = graph.find_paths()
-        for path in paths:
-            start = graph.principals[path[0].source]
-            conditional = any(e.conditional for e in path)
-            steps = [start.name]
-            for edge in path:
-                target = (
-                    "administrator access"
-                    if edge.target == ADMIN
-                    else graph.principals[edge.target].name
-                )
-                steps.append(f"{target} ({edge.method})")
-            self._add(
-                "IAM-ESCALATION-PATH",
-                Severity.HIGH if conditional else Severity.CRITICAL,
-                "Privilege Escalation Path to Administrator",
-                " -> ".join(steps)
-                + (
-                    ". One step depends on a condition that was not evaluated"
-                    if conditional
-                    else ""
-                ),
-                start.name,
-                f"AWS::IAM::{start.kind.title()}",
-                start.arn,
-                "Remove or restrict the permission used in the first step",
-                path=[{"from": e.source, "to": e.target, "method": e.method} for e in path],
+        count = 0
+        for start_arn in graph.edges:
+            path = graph.find_path(start_arn)
+            while path and self.validate:
+                denied = [e for e in path if self._confirmed(e) is False]
+                if not denied:
+                    break
+                graph.rejected.update(denied)
+                path = graph.find_path(start_arn)
+            if path:
+                count += 1
+                self._report_path(graph, path)
+        return count
+
+    def _report_path(self, graph: IAMGraph, path: list[Edge]) -> None:
+        start = graph.principals[path[0].source]
+        conditional = any(e.conditional for e in path)
+        confirmed = self.validate and all(self._confirmed(e) for e in path)
+        steps = [start.name]
+        for edge in path:
+            target = (
+                "administrator access"
+                if edge.target == ADMIN
+                else graph.principals[edge.target].name
             )
-        return len(paths)
+            steps.append(f"{target} ({edge.method})")
+        note = ""
+        if conditional:
+            note = ". One step depends on a condition that was not evaluated"
+        elif confirmed:
+            note = ". The IAM policy simulator allows every step"
+        self._add(
+            "IAM-ESCALATION-PATH",
+            Severity.HIGH if conditional else Severity.CRITICAL,
+            "Privilege Escalation Path to Administrator",
+            " -> ".join(steps) + note,
+            start.name,
+            f"AWS::IAM::{start.kind.title()}",
+            start.arn,
+            "Remove or restrict the permission used in the first step",
+            confidence=0.95 if confirmed else 0.5 if conditional else 0.8,
+            evidence=[
+                {
+                    "source": f"iam:GetAccountAuthorizationDetails, {check.basis}",
+                    "identity": check.principal,
+                    "action": check.action,
+                    "resource": check.resource,
+                    "allowed": check.answer,
+                    "simulator": {True: "allowed", False: "denied", None: "not confirmed"}[
+                        self._simulated.get(check)
+                    ],
+                }
+                for edge in path
+                for check in edge.checks
+            ],
+            path=[{"from": e.source, "to": e.target, "method": e.method} for e in path],
+            validation="confirmed_by_simulator" if confirmed else "potential",
+        )
+
+    def _confirmed(self, edge: Edge) -> Optional[bool]:
+        """True, False, or None when the simulator cannot tell."""
+        # Trust policies are evaluated by the graph only: the simulator does not read them.
+        answers = [self._simulate(c) for c in edge.checks if c.basis == "identity policy"]
+        if False in answers:
+            return False
+        return None if None in answers else True
+
+    def _simulate(self, check: Check) -> Optional[bool]:
+        if check in self._simulated:
+            return self._simulated[check]
+        answer: Optional[bool] = None
+        try:
+            result = self.aws.get_client("iam").simulate_principal_policy(
+                PolicySourceArn=check.principal,
+                ActionNames=[check.action],
+                ResourceArns=[check.resource],
+                ContextEntries=[
+                    {"ContextKeyName": k, "ContextKeyValues": [v], "ContextKeyType": "string"}
+                    for k, v in check.context
+                ],
+            )["EvaluationResults"][0]
+            allowed = result["EvalDecision"] == "allowed"
+            # Without the context values a condition fails, which proves nothing.
+            answer = None if not allowed and result.get("MissingContextValues") else allowed
+        except (ClientError, BotoCoreError) as e:
+            code = (
+                e.response.get("Error", {}).get("Code", "ClientError")
+                if isinstance(e, ClientError)
+                else type(e).__name__
+            )
+            self.add_error("iam", f"policy simulator: {code}")
+        self._simulated[check] = answer
+        return answer
 
 
 def _statements(document: Any) -> list[dict[str, Any]]:
@@ -445,14 +610,34 @@ def _customer_managed(entity: dict[str, Any]) -> list[str]:
     return [a for a in arns if not a.startswith("arn:aws:iam::aws:")]
 
 
-def _condition_values(condition: Any, key: str) -> list[str]:
+_GITHUB = "token.actions.githubusercontent.com:"
+
+
+def _limits_github(condition: Any) -> bool:
+    """
+    Does the condition limit GitHub Actions to known repositories or owners?
+
+    "repo:my*" does not: anyone can register an owner whose name starts like that.
+    """
     if not isinstance(condition, dict):
-        return []
-    return [
-        str(value)
-        for block in condition.values()
-        if isinstance(block, dict)
-        for name, values in block.items()
-        if name.lower() == key
-        for value in as_list(values)
-    ]
+        return False
+    for operator, block in condition.items():
+        kind = str(operator).lower().removeprefix("foranyvalue:")
+        # With IfExists, ForAllValues or a negation, a token without the value passes.
+        if kind not in ("stringequals", "stringlike", "stringequalsignorecase"):
+            continue
+        for key, values in block.items() if isinstance(block, dict) else ():
+            name = str(key).lower()
+            texts = [str(v) for v in as_list(values)]
+            if kind != "stringlike" and not any(c in t for t in texts for c in "*?"):
+                fixed = True
+            else:
+                owners = [t.removeprefix("repo:").split("/")[0] for t in texts]
+                fixed = all(
+                    "/" in t and not any(c in o for c in "*?") for t, o in zip(texts, owners)
+                )
+            if texts and fixed and name.startswith(_GITHUB):
+                claim = name.removeprefix(_GITHUB)
+                if claim == "sub" or claim.startswith("repository"):
+                    return True
+    return False

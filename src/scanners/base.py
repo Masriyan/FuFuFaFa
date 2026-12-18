@@ -61,7 +61,17 @@ class Finding:
 
     # Additional metadata
     metadata: dict[str, Any] = field(default_factory=dict)
+    # How sure the scanner is, 0 to 1. Independent of the severity, which is the damage.
     confidence: Optional[float] = None
+
+    category: Optional[str] = None
+    account_id: Optional[str] = None
+    region: Optional[str] = None
+    impact: Optional[str] = None
+    references: list[str] = field(default_factory=list)
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    # Tells two secrets apart that look the same when masked. Never written anywhere.
+    identity: str = field(default="", repr=False)
 
     @property
     def fingerprint(self) -> str:
@@ -81,9 +91,16 @@ class Finding:
         )
         return hashlib.sha256("\x1f".join(parts).encode("utf-8", "replace")).hexdigest()[:24]
 
+    @property
+    def finding_id(self) -> str:
+        """Names this occurrence. The fingerprint names the problem, wherever it moves."""
+        parts = (self.account_id, self.fingerprint, self.line_number, self.commit_hash)
+        return hashlib.sha256("\x1f".join(map(str, parts)).encode()).hexdigest()[:24]
+
     def to_dict(self) -> dict[str, Any]:
         """Convert finding to dictionary."""
         return {
+            "finding_id": self.finding_id,
             "fingerprint": self.fingerprint,
             "rule_id": self.rule_id,
             "severity": self.severity.value,
@@ -98,6 +115,15 @@ class Finding:
             "suggestion": self.suggestion,
             "metadata": {k: v for k, v in self.metadata.items() if k != "discriminator"},
             "confidence": self.confidence,
+            "category": self.category,
+            "account_id": self.account_id,
+            "region": self.region or self.metadata.get("region"),
+            "impact": self.impact,
+            "references": self.references,
+            "evidence": self.evidence,
+            "status": "open",
+            "first_seen": None,  # known only with a baseline or a database
+            "last_seen": None,
         }
 
 
@@ -147,6 +173,7 @@ class ScanResult:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert scan result to dictionary."""
+        seen = self.started_at.isoformat()
         return {
             "scan_type": self.scan_type,
             "target": self.target,
@@ -161,7 +188,7 @@ class ScanResult:
                 "low": self.low_count,
                 "info": self.info_count,
             },
-            "findings": [f.to_dict() for f in self.findings],
+            "findings": [{**f.to_dict(), "last_seen": seen} for f in self.findings],
             "errors": self.errors,
             "error_message": self.error_message,
             "metadata": self.metadata,
@@ -177,11 +204,15 @@ class BaseScanner(ABC):
     """
 
     scanner_type: str = "base"
+    # Used for findings that do not set their own.
+    category: str = "misconfiguration"
+    default_confidence: float = 1.0
 
     def __init__(self) -> None:
         """Initialize the scanner."""
         self._findings: list[Finding] = []
-        self._errors: dict[tuple[str, str], int] = {}
+        self._seen: set[tuple[Any, ...]] = set()
+        self._errors: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._mutex = threading.Lock()
 
     @abstractmethod
@@ -198,23 +229,42 @@ class BaseScanner(ABC):
         pass
 
     def add_finding(self, finding: Finding) -> None:
-        """Add a finding to the results. Safe to call from worker threads."""
+        """Add a finding, unless the same one is there. Safe to call from worker threads."""
+        finding.category = finding.category or self.category
+        if finding.confidence is None:
+            finding.confidence = self.default_confidence
+        key = (finding.finding_id, finding.identity, finding.description)
         with self._mutex:
-            self._findings.append(finding)
+            if key not in self._seen:
+                self._seen.add(key)
+                self._findings.append(finding)
 
-    def add_error(self, component: str, message: str) -> None:
+    def add_error(
+        self, component: str, message: str, kind: str = "error", region: Optional[str] = None
+    ) -> None:
         """
         Record a check that could not run.
 
         Any recorded error makes the result "partial": unknown is not clean.
+
+        Args:
+            component: AWS service or part of the scanner
+            message: What failed
+            kind: access_denied, throttled, unavailable or error
+            region: AWS region, if the check was regional
         """
         with self._mutex:
-            key = (component, message)
-            self._errors[key] = self._errors.get(key, 0) + 1
+            entry = self._errors.setdefault(
+                (component, message, kind), {"count": 0, "regions": set()}
+            )
+            entry["count"] += 1
+            if region:
+                entry["regions"].add(region)
 
     def clear_findings(self) -> None:
         """Clear all findings and errors."""
         self._findings.clear()
+        self._seen.clear()
         self._errors.clear()
 
     def get_findings(self) -> list[Finding]:
@@ -256,8 +306,14 @@ class BaseScanner(ABC):
             completed_at=datetime.now(timezone.utc),
             findings=findings,
             errors=[
-                {"component": component, "message": message, "count": count}
-                for (component, message), count in self._errors.items()
+                {
+                    "component": component,
+                    "message": message,
+                    "count": entry["count"],
+                    "kind": kind,
+                    "regions": sorted(entry["regions"]),
+                }
+                for (component, message, kind), entry in sorted(self._errors.items())
             ],
             metadata=metadata or {},
         )

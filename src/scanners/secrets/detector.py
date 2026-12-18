@@ -6,7 +6,10 @@ history, Lambda environment variables) shares the same rules, the same
 de-duplication and the same masking.
 """
 
+import hashlib
+import hmac
 import re
+import secrets
 from bisect import bisect_right, insort
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -67,6 +70,24 @@ def mask_secret(secret: str) -> str:
     if secret.startswith("-----BEGIN"):
         return secret.split("\n", 1)[0].split("\\n", 1)[0][:60] + " ********"
     return f"{secret[:4]}********" if len(secret) >= 16 else "********"
+
+
+_PROCESS_KEY = secrets.token_bytes(32)
+
+
+def secret_identity(secret: str) -> str:
+    """Compares two secrets inside this process. Useless outside of it."""
+    return hmac.new(_PROCESS_KEY, secret.encode("utf-8", "replace"), hashlib.sha256).hexdigest()
+
+
+def secret_check(secret: str) -> str:
+    """
+    Twelve bits that tell a replaced secret from the old one in a baseline.
+
+    It is this short on purpose. One in 4,096 wrong guesses fits as well, so the value
+    cannot confirm a guessed password.
+    """
+    return hashlib.sha256(b"fufufafa" + secret.encode("utf-8", "replace")).hexdigest()[:3]
 
 
 @dataclass
@@ -134,9 +155,11 @@ class SecretDetector:
             if IGNORE_MARKER in text[line_start:line_end]:
                 self.suppressed += 1
                 continue
+            value = text[c.start : c.end]
             metadata: dict[str, Any] = {
                 "secret_type": c.secret_type,
-                "matched_value": mask_secret(text[c.start : c.end]),
+                "matched_value": mask_secret(value),
+                "secret_check": secret_check(value),
                 "line_content": _redact(text, line_start, line_end, spans, c.start),
             }
             metadata["discriminator"] = metadata["line_content"]
@@ -154,6 +177,7 @@ class SecretDetector:
                     suggestion=c.suggestion,
                     confidence=round(c.confidence, 2),
                     metadata=metadata,
+                    identity=secret_identity(value),
                 )
             )
         return findings

@@ -13,6 +13,7 @@ from src.config import get_settings
 from src.core.exceptions import ConfigurationError, FuFuFaFaError, IaCScanError
 from src.core.logger import ScanLogger
 from src.scanners.base import BaseScanner, Finding, Severity
+from src.utils.process import run_tool
 
 FRAMEWORKS = (
     "terraform",
@@ -54,12 +55,14 @@ class IaCScanner(BaseScanner):
     """Infrastructure as Code scanner using Checkov."""
 
     scanner_type = "iac"
+    default_confidence = 0.9  # a static check does not know the deployed state
 
     def __init__(
         self,
         framework: Optional[str] = None,
         skip_checks: Optional[list[str]] = None,
         custom_rules_path: Optional[str] = None,
+        config_file: Optional[str] = None,
     ):
         """
         Initialize the IaC scanner.
@@ -68,6 +71,8 @@ class IaCScanner(BaseScanner):
             framework: One framework, or None for all common ones
             skip_checks: Check IDs to skip
             custom_rules_path: Directory with Checkov checks. Python files in it are executed
+            config_file: Checkov configuration. A .checkov.yaml in the target is never used,
+                because it can run code and switch checks off
         """
         super().__init__()
         settings = get_settings()
@@ -78,7 +83,9 @@ class IaCScanner(BaseScanner):
         self.frameworks = [framework] if framework else list(DEFAULT_FRAMEWORKS)
         self.skip_checks = skip_checks or settings.iac_skip_checks
         self.custom_rules_path = custom_rules_path or settings.iac_custom_rules_path
+        self.config_file = config_file
         self.timeout = settings.scan_timeout
+        self._version = ""
         self._stats: dict[str, int] = {}
 
     async def scan(self, target: str) -> dict[str, Any]:
@@ -103,10 +110,21 @@ class IaCScanner(BaseScanner):
         result = self.create_result(
             target=str(path),
             started_at=started_at,
-            metadata={"frameworks": self.frameworks, **self._stats},
+            metadata={
+                "frameworks": self.frameworks,
+                **self._stats,
+                "checkov_version": self._version,
+                "ignored_checkov_config": self._has_config(path),
+            },
         )
         log.end(result.total_findings, len(result.errors))
         return result.to_dict()
+
+    @staticmethod
+    def _has_config(path: Path) -> bool:
+        """The project has settings for Checkov that were deliberately not used."""
+        folder = path if path.is_dir() else path.parent
+        return any((folder / name).exists() for name in (".checkov.yaml", ".checkov.yml"))
 
     @staticmethod
     def _find_checkov() -> str:
@@ -122,21 +140,19 @@ class IaCScanner(BaseScanner):
     def _run_checkov(self, path: Path) -> list[dict[str, Any]]:
         cmd = [self._find_checkov(), "-o", "json", "--quiet", "--compact", "--skip-download"]
         cmd += ["--framework", *self.frameworks]
-        cmd += ["--file" if path.is_file() else "--directory", str(path)]
+        # Checkov looks for "--directory" followed by a path, and then loads .checkov.yaml
+        # from there. In this form it does not. See TestCheckovIsolation.
+        cmd += ["--file", str(path)] if path.is_file() else [f"--directory={path}"]
         if self.skip_checks:
             cmd += ["--skip-check", ",".join(self.skip_checks)]
         if self.custom_rules_path:
-            cmd += ["--external-checks-dir", self.custom_rules_path]
+            cmd += ["--external-checks-dir", str(Path(self.custom_rules_path).resolve())]
+        if self.config_file:
+            cmd += ["--config-file", str(Path(self.config_file).resolve())]
         try:
-            run = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                encoding="utf-8",
-                errors="replace",
-                stdin=subprocess.DEVNULL,
-            )
+            # Checkov evaluates expressions from the scanned files, and its evaluator has had
+            # sandbox escapes. It gets no credentials, because a local scan needs none.
+            run = run_tool(cmd, self.timeout, hide=("AWS_", "GITHUB_", "GH_"))
         except subprocess.TimeoutExpired:
             raise IaCScanError(f"Checkov did not finish within {self.timeout} seconds") from None
         # 0: no findings, 1: findings. Anything else is a failure, not a clean result.
@@ -152,6 +168,11 @@ class IaCScanner(BaseScanner):
     def _parse(self, reports: list[dict[str, Any]], log: ScanLogger) -> None:
         for report in reports:
             summary = report.get("summary", report)
+            self._version = summary.get("checkov_version") or self._version
+            if self._version and not self._version.startswith("3."):
+                self.add_error(
+                    "iac", f"Checkov {self._version} is not supported, its results may be misread"
+                )
             self._stats["checks_passed"] += summary.get("passed", 0)
             self._stats["checks_failed"] += summary.get("failed", 0)
             self._stats["checks_skipped"] += summary.get("skipped", 0)
@@ -163,8 +184,7 @@ class IaCScanner(BaseScanner):
                 self.add_finding(finding)
                 log.finding(finding.severity.value, finding.title, finding.file_path)
 
-    @staticmethod
-    def _to_finding(check: dict[str, Any]) -> Finding:
+    def _to_finding(self, check: dict[str, Any]) -> Finding:
         check_id = check.get("check_id") or "UNKNOWN"
         try:
             severity = Severity(str(check.get("severity")).lower())
@@ -183,4 +203,12 @@ class IaCScanner(BaseScanner):
             file_path=(check.get("file_path") or "").lstrip("/") or None,
             line_number=lines[0] or None,
             suggestion=check.get("guideline") or "Review and fix the configuration",
+            references=[check["guideline"]] if check.get("guideline") else [],
+            evidence=[
+                {
+                    "source": f"checkov {self._version}".strip(),
+                    "resource": resource,
+                    "observed": {"lines": check.get("file_line_range")},
+                }
+            ],
         )

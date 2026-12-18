@@ -108,6 +108,7 @@ def run_iac_scan(
     target_path: str,
     framework: Optional[str] = None,
     skip_checks: Optional[list[str]] = None,
+    config_file: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Run IaC scan as async task.
@@ -116,6 +117,7 @@ def run_iac_scan(
         target_path: Path to IaC files
         framework: IaC framework
         skip_checks: Checks to skip
+        config_file: Trusted Checkov configuration
 
     Returns:
         Scan results dictionary
@@ -127,6 +129,7 @@ def run_iac_scan(
     scanner = IaCScanner(
         framework=framework,
         skip_checks=skip_checks,
+        config_file=config_file,
     )
 
     result = asyncio.run(scanner.scan(target_path))
@@ -139,6 +142,7 @@ def run_iam_analysis(
     profile: Optional[str] = None,
     check_escalation: bool = True,
     check_unused: bool = True,
+    validate: bool = False,
 ) -> dict[str, Any]:
     """
     Run IAM analysis as async task.
@@ -147,6 +151,7 @@ def run_iam_analysis(
         profile: AWS profile name
         check_escalation: Check for escalation paths
         check_unused: Check for unused permissions
+        validate: Check each step with the IAM policy simulator
 
     Returns:
         Analysis results dictionary
@@ -159,6 +164,7 @@ def run_iam_analysis(
         profile=profile,
         check_escalation=check_escalation,
         check_unused=check_unused,
+        validate=validate,
     )
 
     result = asyncio.run(analyzer.scan())
@@ -180,3 +186,28 @@ def run_container_scan(self: Any, target: str) -> dict[str, Any]:
 
     self.update_state(state="SCANNING", meta={"target": target})
     return asyncio.run(ContainerScanner().scan(target))
+
+
+@celery_app.task(bind=True, name="fufufafa.tasks.attack_paths")
+def run_attack_path_analysis(
+    self: Any,
+    profile: Optional[str] = None,
+    regions: Optional[list[str]] = None,
+    validate: bool = False,
+) -> dict[str, Any]:
+    """
+    Run attack path analysis as async task.
+
+    Args:
+        profile: AWS profile name
+        regions: List of regions to read
+        validate: Check IAM steps with the IAM policy simulator
+
+    Returns:
+        Analysis results dictionary
+    """
+    from src.scanners.attack_path import AttackPathScanner
+
+    self.update_state(state="ANALYZING", meta={"profile": profile or "default"})
+    scanner = AttackPathScanner(profile=profile, regions=regions, validate=validate)
+    return asyncio.run(scanner.scan())

@@ -43,14 +43,23 @@ class ErrorHandlingGroup(TyperGroup):
                 f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()
             )
         except ModuleNotFoundError as e:
-            if (e.name or "").startswith("src"):
-                raise
             message = (
                 f"Python module {e.name} is missing. "
                 'In the FuFuFaFa folder, run: pip install ".[all]"'
             )
         except OSError as e:
             message = f"{e.strerror or type(e).__name__}: {e.filename or ''}"
+        except (typer.Exit, typer.Abort):
+            raise
+        except Exception as e:
+            if hasattr(e, "exit_code"):  # usage errors; Typer may bundle its own Click
+                raise
+            # Python would exit with code 1, which means "findings" here.
+            if ctx.params.get("debug"):
+                console.print_exception(show_locals=False)  # locals may hold secrets
+            message = (
+                f"Unexpected {type(e).__name__}. Run with --debug before the command for details"
+            )
         console.print(f"[error]❌ {escape(message)}[/]")
         raise typer.Exit(EXIT_ERROR)
 
@@ -122,10 +131,21 @@ BaselineOpt = Annotated[
 WriteBaselineOpt = Annotated[
     Optional[Path], typer.Option("--write-baseline", help="Accept all current findings")
 ]
+BaselineDaysOpt = Annotated[
+    Optional[int],
+    typer.Option(
+        "--baseline-days", min=1, help="New entries of --write-baseline expire after these days"
+    ),
+]
 SaveOpt = Annotated[bool, typer.Option("--save", help="Save the results to the database")]
 NotifyOpt = Annotated[bool, typer.Option("--notify", help="Send a summary to the webhook")]
 ComplianceOpt = Annotated[
-    Optional[str], typer.Option("--compliance", help="Assess controls: cis-aws, pci-dss")
+    Optional[str],
+    typer.Option(
+        "--compliance",
+        help="Assess controls: cis-aws, pci-dss, nist-800-53, nist-csf, iso-27001, soc2, "
+        "aws-waf-security (comma-separated)",
+    ),
 ]
 ProfileArg = Annotated[Optional[str], typer.Argument(help="AWS profile name")]
 ProfileOpt = Annotated[
@@ -195,6 +215,7 @@ def _finish(
     fail_on: str,
     baseline: Optional[Path],
     write_baseline: Optional[Path],
+    baseline_days: Optional[int],
     save: bool,
     notify: bool,
     compliance: Optional[str] = None,
@@ -209,13 +230,18 @@ def _finish(
         # Before the baseline: an accepted finding still breaks a control.
         results["compliance"] = [assess(results, f) for f in _split(compliance) or []]
     if write_baseline:
-        count = baselines.write_baseline(results, write_baseline)
+        count = baselines.write_baseline(results, write_baseline, baseline_days)
         console.print(
             f"[success]✅ Baseline with {count} findings: {escape(str(write_baseline))}[/]"
         )
     if baseline:
         hidden = baselines.apply_baseline(results, baseline)
         console.print(f"[dim]{hidden} finding(s) hidden by the baseline[/]")
+        if results["metadata"]["expired_exceptions"]:
+            console.print(
+                f"[warning]⚠️ {results['metadata']['expired_exceptions']} exception(s) "
+                "in the baseline have expired[/]"
+            )
 
     _show(results, name)
     if output:
@@ -306,14 +332,16 @@ def _show(results: dict[str, Any], name: str) -> None:
         table = Table(title=assessment["framework"])
         for column in ("Control", "Title", "Status"):
             table.add_column(column)
-        colors = {"PASS": "green", "FAIL": "red", "NOT ASSESSED": "dim"}
+        colors = {"PASS": "green", "FAIL": "red", "ERROR": "yellow"}
         for control in assessment["controls"]:
-            color = colors[control["status"]]
+            color = colors.get(control["status"], "dim")
             table.add_row(
                 control["control_id"], control["title"], f"[{color}]{control['status']}[/]"
             )
         console.print(table)
 
+    for text in results["metadata"].get("limitations", []):
+        console.print(f"[dim]Note: {escape(text)}[/]")
     if results["errors"]:
         console.print("[warning]⚠️ The scan is incomplete. These checks could not run:[/]")
         for error in results["errors"]:
@@ -366,6 +394,7 @@ def secret_scan(
     fail_on: FailOnOpt = "high",
     baseline: BaselineOpt = None,
     write_baseline: WriteBaselineOpt = None,
+    baseline_days: BaselineDaysOpt = None,
     save: SaveOpt = False,
     notify: NotifyOpt = False,
     compliance: ComplianceOpt = None,
@@ -400,6 +429,7 @@ def secret_scan(
         fail_on=fail_on,
         baseline=baseline,
         write_baseline=write_baseline,
+        baseline_days=baseline_days,
         save=save,
         notify=notify,
         compliance=compliance,
@@ -430,6 +460,7 @@ def cloud_scan(
     fail_on: FailOnOpt = "high",
     baseline: BaselineOpt = None,
     write_baseline: WriteBaselineOpt = None,
+    baseline_days: BaselineDaysOpt = None,
     save: SaveOpt = False,
     notify: NotifyOpt = False,
     compliance: ComplianceOpt = None,
@@ -461,9 +492,77 @@ def cloud_scan(
         fail_on=fail_on,
         baseline=baseline,
         write_baseline=write_baseline,
+        baseline_days=baseline_days,
         save=save,
         notify=notify,
         compliance=compliance,
+    )
+
+
+@cloud_app.command("attack-paths")
+def cloud_attack_paths(
+    profile: ProfileArg = None,
+    profile_option: ProfileOpt = None,
+    regions: Annotated[
+        Optional[str],
+        typer.Option("--regions", "-r", help="Comma-separated  [default: all enabled regions]"),
+    ] = None,
+    validate: Annotated[
+        bool,
+        typer.Option(
+            "--validate", help="Check each step with the IAM policy simulator (read-only, slower)"
+        ),
+    ] = False,
+    graph: Annotated[
+        Optional[Path],
+        typer.Option("--graph", help="Write the resource graph to a .json or .mmd (Mermaid) file"),
+    ] = None,
+    output: OutputOpt = None,
+    as_json: JsonOpt = False,
+    report: ReportOpt = None,
+    report_dir: ReportDirOpt = None,
+    fail_on: FailOnOpt = "high",
+    baseline: BaselineOpt = None,
+    write_baseline: WriteBaselineOpt = None,
+    baseline_days: BaselineDaysOpt = None,
+    save: SaveOpt = False,
+    notify: NotifyOpt = False,
+) -> None:
+    """
+    🧭 Find chains from the internet to administrator access or data. Read-only.
+
+    The paths are derived from the configuration. They are not tested attacks.
+
+    Examples:
+        fufufafa cloud attack-paths my-profile
+        fufufafa cloud attack-paths --validate --graph paths.mmd
+    """
+    from src.reports.generator import write_private
+    from src.scanners.attack_path import AttackPathScanner
+
+    _check_options(fail_on, report, None, notify)
+    if graph and graph.suffix not in (".json", ".mmd"):
+        raise ConfigurationError("The --graph file must end in .json or .mmd")
+    scanner = AttackPathScanner(
+        profile=profile_option or profile, regions=_split(regions), validate=validate
+    )
+    results = asyncio.run(scanner.scan())
+    if graph:
+        write_private(graph, scanner.graph.export(graph.suffix[1:]))
+        console.print(f"[success]✅ Graph: {escape(str(graph))}[/]")
+    _finish(
+        results,
+        "Attack Path Analysis",
+        output=output,
+        as_json=as_json,
+        report=report,
+        report_dir=report_dir,
+        fail_on=fail_on,
+        baseline=baseline,
+        write_baseline=write_baseline,
+        baseline_days=baseline_days,
+        save=save,
+        notify=notify,
     )
 
 
@@ -482,6 +581,15 @@ def iac_scan(
     skip_checks: Annotated[
         Optional[str], typer.Option("--skip", help="Comma-separated check IDs to skip")
     ] = None,
+    checkov_config: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--checkov-config",
+            exists=True,
+            dir_okay=False,
+            help="Checkov configuration that you trust. A .checkov.yaml in PATH is not used",
+        ),
+    ] = None,
     output: OutputOpt = None,
     as_json: JsonOpt = False,
     report: ReportOpt = None,
@@ -489,6 +597,7 @@ def iac_scan(
     fail_on: FailOnOpt = "high",
     baseline: BaselineOpt = None,
     write_baseline: WriteBaselineOpt = None,
+    baseline_days: BaselineDaysOpt = None,
     save: SaveOpt = False,
     notify: NotifyOpt = False,
 ) -> None:
@@ -502,7 +611,11 @@ def iac_scan(
     from src.scanners.iac.scanner import IaCScanner
 
     _check_options(fail_on, report, None, notify)
-    scanner = IaCScanner(framework=framework, skip_checks=_split(skip_checks))
+    scanner = IaCScanner(
+        framework=framework,
+        skip_checks=_split(skip_checks),
+        config_file=str(checkov_config) if checkov_config else None,
+    )
     _finish(
         asyncio.run(scanner.scan(str(path))),
         "IaC Scan",
@@ -513,6 +626,7 @@ def iac_scan(
         fail_on=fail_on,
         baseline=baseline,
         write_baseline=write_baseline,
+        baseline_days=baseline_days,
         save=save,
         notify=notify,
     )
@@ -528,6 +642,12 @@ def iam_analyze(
     check_unused: Annotated[
         bool, typer.Option("--unused/--no-unused", help="Find roles not used for 90 days")
     ] = True,
+    validate: Annotated[
+        bool,
+        typer.Option(
+            "--validate", help="Check each step with the IAM policy simulator (read-only, slower)"
+        ),
+    ] = False,
     graph: Annotated[
         Optional[Path],
         typer.Option(
@@ -543,6 +663,7 @@ def iam_analyze(
     fail_on: FailOnOpt = "high",
     baseline: BaselineOpt = None,
     write_baseline: WriteBaselineOpt = None,
+    baseline_days: BaselineDaysOpt = None,
     save: SaveOpt = False,
     notify: NotifyOpt = False,
 ) -> None:
@@ -563,6 +684,7 @@ def iam_analyze(
         profile=profile_option or profile,
         check_escalation=check_escalation,
         check_unused=check_unused,
+        validate=validate,
     )
     results = asyncio.run(analyzer.scan())
     if graph and analyzer.graph:
@@ -578,6 +700,7 @@ def iam_analyze(
         fail_on=fail_on,
         baseline=baseline,
         write_baseline=write_baseline,
+        baseline_days=baseline_days,
         save=save,
         notify=notify,
     )
@@ -595,6 +718,7 @@ def container_scan(
     fail_on: FailOnOpt = "high",
     baseline: BaselineOpt = None,
     write_baseline: WriteBaselineOpt = None,
+    baseline_days: BaselineDaysOpt = None,
     save: SaveOpt = False,
     notify: NotifyOpt = False,
 ) -> None:
@@ -618,6 +742,7 @@ def container_scan(
         fail_on=fail_on,
         baseline=baseline,
         write_baseline=write_baseline,
+        baseline_days=baseline_days,
         save=save,
         notify=notify,
     )
@@ -732,7 +857,7 @@ def show_config() -> None:
         "Parallel AWS checks": settings.max_concurrent_scans,
         "Scan timeout (s)": settings.scan_timeout,
         "Extra secret rules": settings.secret_rules_path or "(none)",
-        "Git token": "set" if settings.git_token else "(none)",
+        "Git token": f"for {settings.git_token_host}" if settings.git_token else "(none)",
         "Webhook": settings.webhook_type if settings.webhook_url else "(none)",
         "Report directory": settings.report_output_dir,
         "Report format": settings.report_format,

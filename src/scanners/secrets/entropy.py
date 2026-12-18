@@ -78,6 +78,8 @@ _PUBLIC_PEM = re.compile(
     r"-----BEGIN (CERTIFICATE|PUBLIC KEY|RSA PUBLIC KEY|CERTIFICATE REQUEST|X509 CRL)-----"
     r"[\s\S]{0,20000}?-----END \1-----"
 )
+# The key type at the start of a public SSH key. Private keys start with "b3BlbnNzaC1r".
+_PUBLIC_SSH = re.compile(r"AAAA(?:B3NzaC1|C3NzaC1|E2VjZHNh|GnNrLX|InNrLW)")
 _TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
 
 
@@ -86,7 +88,7 @@ def _is_likely_not_secret(data: str) -> bool:
     # Hex strings (checksums, commit IDs) and UUIDs
     if re.fullmatch(r"[0-9a-fA-F-]+", data):
         return True
-    if _HASH_PREFIX.match(data):
+    if _HASH_PREFIX.match(data) or _PUBLIC_SSH.match(data):
         return True
     # Alphabets used for encoding tables
     if "abcdefghijklm" in data.lower():
@@ -122,6 +124,8 @@ def find_high_entropy_strings(
         text = _PUBLIC_PEM.sub(lambda m: " " * len(m.group()), text)
     for match in _TOKEN.finditer(text):
         value = match.group()
+        if _HASH_PREFIX.match(value):  # "sha256=..." as in the RECORD file of Python packages
+            continue
         # "name=VALUE" is one token for the regex; judge the value only.
         head, sep, tail = value.partition("=")
         offset = len(head) + 1 if sep and len(tail.strip("=")) >= min_length else 0

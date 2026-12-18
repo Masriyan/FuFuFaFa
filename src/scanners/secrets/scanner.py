@@ -44,8 +44,6 @@ DEFAULT_EXCLUDED_DIRS = {
     ".ruff_cache",
     ".terraform",
     "site-packages",
-    ".idea",
-    ".vscode",
     ".gradle",
 }
 
@@ -108,7 +106,15 @@ def decode_text(content: bytes) -> Optional[str]:
     """Decode text in UTF-8 or UTF-16. Returns None for binary data."""
     if content[:2] in (b"\xff\xfe", b"\xfe\xff"):
         return content.decode("utf-16", errors="replace")
-    if b"\0" in content[:8192]:
+    head = content[:8192]
+    if b"\0" in head:
+        # UTF-16 without a byte order mark: in mostly Latin text, every other byte is zero.
+        even, odd = head[::2].count(0), head[1::2].count(0)
+        half = max(1, len(head) // 2)
+        if odd > 0.7 * half and even < 0.05 * half:
+            return content.decode("utf-16-le", errors="replace")
+        if even > 0.7 * half and odd < 0.05 * half:
+            return content.decode("utf-16-be", errors="replace")
         return None
     return content.decode("utf-8-sig", errors="replace")
 
@@ -117,6 +123,7 @@ class SecretScanner(BaseScanner):
     """Finds hardcoded secrets with patterns, YAML rules and entropy analysis."""
 
     scanner_type = "secret"
+    category = "secret"
 
     def __init__(
         self,
@@ -150,11 +157,13 @@ class SecretScanner(BaseScanner):
         def default(value: Any, fallback: Any) -> Any:
             return fallback if value is None else value
 
+        self._history_requested = scan_git_history is True
         self.scan_git_history = default(scan_git_history, settings.secret_scan_git_history)
         self.max_commits = default(max_commits, settings.secret_max_commits)
         threshold = default(entropy_threshold, settings.secret_entropy_threshold)
         self.max_file_size = settings.secret_max_file_size_mb * 1024 * 1024
         self.git_token = settings.git_token
+        self.git_token_host = settings.git_token_host
         self.exclude_patterns = list(exclude_patterns or [])
         self.show_progress = show_progress
         self._detector = SecretDetector(
@@ -176,6 +185,8 @@ class SecretScanner(BaseScanner):
         self._stats = {
             "files_scanned": 0,
             "files_skipped_binary": 0,
+            "files_excluded": 0,
+            "directories_excluded": 0,
             "commits_scanned": 0,
             "bytes_scanned": 0,
         }
@@ -185,7 +196,7 @@ class SecretScanner(BaseScanner):
         helper: Optional[GitHelper] = None
         try:
             if is_git_url(target):
-                helper = GitHelper(target, auth_token=self.git_token)
+                helper = GitHelper(target, self.git_token, self.git_token_host)
                 root = Path(helper.path)
             else:
                 root = Path(target).expanduser().resolve()
@@ -198,7 +209,8 @@ class SecretScanner(BaseScanner):
             self._ignored = self._read_ignore_file(root)
             current = self._scan_files(root)
             historic: list[Finding] = []
-            if helper is not None and self.scan_git_history:
+            history = self._history_status(root, helper)
+            if helper is not None and history == "scanned":
                 historic = self._scan_history(helper)
             for finding in self._merge(current, historic):
                 self.add_finding(finding)
@@ -209,6 +221,7 @@ class SecretScanner(BaseScanner):
                 started_at=started_at,
                 metadata={
                     **self._stats,
+                    "history": history,
                     "rules_active": self._detector.rule_count,
                     "suppressed_inline": self._detector.suppressed,
                 },
@@ -222,6 +235,19 @@ class SecretScanner(BaseScanner):
         finally:
             if helper is not None:
                 helper.cleanup()
+
+    def _history_status(self, root: Path, helper: Optional[GitHelper]) -> str:
+        """Say in the result whether the history was part of the scan, and why not."""
+        if not self.scan_git_history:
+            return "disabled"
+        if helper is not None:
+            return "scanned"
+        inside = any((parent / ".git").exists() for parent in root.parents)
+        status = "not_scanned_inside_a_repository" if inside else "not_a_repository"
+        if self._history_requested:
+            hint = "Scan the root of the repository instead" if inside else "No repository found"
+            self.add_error("history", f"The git history was not scanned. {hint}")
+        return status
 
     # -- files -----------------------------------------------------------------
 
@@ -255,17 +281,23 @@ class SecretScanner(BaseScanner):
 
         for folder, dirs, names in os.walk(root, onerror=failed):
             base = Path(folder)
-            dirs[:] = sorted(
+            wanted = [
                 d
                 for d in dirs
                 if not self._is_excluded((base / d / "_").relative_to(root).as_posix())
-            )
+            ]
+            self._stats["directories_excluded"] += len(dirs) - len(wanted)
+            dirs[:] = sorted(wanted)
             for name in sorted(names):
                 path = base / name
                 relative = path.relative_to(root).as_posix()
                 # Links may point outside the target, and sockets or pipes would block.
-                if not path.is_symlink() and path.is_file() and not self._is_excluded(relative):
-                    yield path, relative
+                if path.is_symlink() or not path.is_file():
+                    continue
+                if self._is_excluded(relative):
+                    self._stats["files_excluded"] += 1
+                    continue
+                yield path, relative
 
     def _scan_files(self, root: Path) -> list[Finding]:
         files = list(self._walk(root))
@@ -338,16 +370,21 @@ class SecretScanner(BaseScanner):
         merged = list(current)
         for finding in current:
             finding.metadata["in_current_files"] = True
-        first: dict[str, Finding] = {}
+
+        # The identity tells two keys apart that look the same when they are masked.
+        def key(finding: Finding) -> tuple[str, str]:
+            return finding.fingerprint, finding.identity
+
+        first: dict[tuple[str, str], Finding] = {}
         for finding in historic:
-            first.setdefault(finding.fingerprint, finding)
+            first.setdefault(key(finding), finding)
         for finding in current:
-            origin = first.pop(finding.fingerprint, None)
+            origin = first.pop(key(finding), None)
             if origin is not None:
                 finding.commit_hash = origin.commit_hash
-        known = {f.fingerprint for f in current}
+        known = {key(f) for f in current}
         for finding in first.values():
-            if finding.fingerprint not in known:
+            if key(finding) not in known:
                 finding.metadata["in_current_files"] = False
                 merged.append(finding)
         return merged

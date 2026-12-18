@@ -1,11 +1,12 @@
 """Git access for the secret scanner: cloning and history traversal."""
 
+import os
 import re
 import shutil
 import tempfile
 from collections.abc import Iterator
 from typing import Any, Optional
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from git import Blob, Commit, Repo
 from git.exc import GitCommandError, InvalidGitRepositoryError, NoSuchPathError
@@ -33,28 +34,63 @@ def redact_url(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, "", ""))
 
 
+def credential_environment(url: str, token: str) -> dict[str, str]:
+    """
+    Git settings that hand a token to one host, through the environment.
+
+    In the URL, the token would be visible in the process list and would be written to
+    the configuration of the clone. The empty helper comes first, so that git does not
+    store the token in the credential helpers of the user.
+    """
+    parts = urlsplit(url)
+    script = (
+        '!f() { test "$1" = get && echo username=x-access-token '
+        '&& echo "password=$FUFUFAFA_CLONE_TOKEN"; }; f'
+    )
+    first = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+    return {
+        "FUFUFAFA_CLONE_TOKEN": token,
+        "GIT_CONFIG_COUNT": str(first + 2),
+        f"GIT_CONFIG_KEY_{first}": "credential.helper",
+        f"GIT_CONFIG_VALUE_{first}": "",
+        f"GIT_CONFIG_KEY_{first + 1}": f"credential.https://{parts.netloc}.helper",
+        f"GIT_CONFIG_VALUE_{first + 1}": script,
+    }
+
+
 class GitHelper:
     """Opens a local repository, or clones a URL into a temporary directory."""
 
-    def __init__(self, path: str, auth_token: Optional[str] = None):
+    def __init__(self, path: str, auth_token: Optional[str] = None, token_host: str = "github.com"):
         """
         Args:
             path: Local path or git URL
             auth_token: Access token for private https repositories
+            token_host: The only host that gets the token
         """
+        self._token_host = token_host.lower()
         self._temp_dir: Optional[str] = None
         self._repo: Optional[Repo] = None
         self.path = self._clone(path, auth_token) if is_git_url(path) else path
 
     def _clone(self, url: str, token: Optional[str]) -> str:
         self._temp_dir = tempfile.mkdtemp(prefix="fufufafa_")
-        clone_url = url
+        # No checkout hooks run on clone; a password prompt would hang, so it is off.
+        # GIT_ASKPASS is set too: an empty value keeps git from opening SSH_ASKPASS dialogs.
+        environment = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
         parts = urlsplit(url)
         if token and parts.scheme == "https" and "@" not in parts.netloc:
-            clone_url = f"https://x-access-token:{quote(token, safe='')}@{parts.netloc}{parts.path}"
+            if self._token_host in (parts.netloc.lower(), parts.hostname):
+                environment |= credential_environment(url, token)
+            else:
+                logger.warning(
+                    "The git token is for %s and was not sent to %s. "
+                    "Set FUFUFAFA_GIT_TOKEN_HOST to change this",
+                    self._token_host,
+                    parts.hostname,
+                )
         try:
-            # No checkout hooks run on clone; a password prompt would hang, so it is off.
-            Repo.clone_from(clone_url, self._temp_dir, env={"GIT_TERMINAL_PROMPT": "0"})
+            Repo.clone_from(url, self._temp_dir, env=environment)
         except GitCommandError as e:
             self.cleanup()
             # The git error text repeats the URL, which may hold the token.

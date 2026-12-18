@@ -53,7 +53,7 @@ class ReportGenerator:
             raise ConfigurationError(
                 f"Unknown report format: {', '.join(unknown)}. Available: {', '.join(EXTENSIONS)}"
             )
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
         kind = re.sub(r"\W+", "_", str(scan_results.get("scan_type", "scan")))
         name = report_name or f"fufufafa_{kind}_{stamp}"
         paths = []
@@ -95,6 +95,43 @@ def _location(finding: dict[str, Any]) -> str:
     if path and (finding.get("metadata") or {}).get("in_current_files") is False:
         path += f" (only in git history, commit {str(finding.get('commit_hash'))[:12]})"
     return path
+
+
+def _facts(finding: dict[str, Any]) -> list[tuple[str, str]]:
+    """Facts that every report shows in the same way. Files of old versions lack some."""
+    facts = []
+    if finding.get("region"):
+        facts.append(("Region", str(finding["region"])))
+    if finding.get("impact"):
+        facts.append(("Impact", str(finding["impact"])))
+    if finding.get("confidence") is not None:
+        facts.append(("Confidence", f"{float(finding['confidence']):.0%}"))
+    sources = sorted({str(e.get("source")) for e in finding.get("evidence") or []})
+    if sources:
+        facts.append(("Evidence", "; ".join(sources)))
+    if finding.get("status") == "exception_expired":
+        facts.append(("Status", "Accepted earlier, but the exception has expired"))
+    return facts
+
+
+def _notes(results: dict[str, Any]) -> list[str]:
+    """Limits of the scan, and what a baseline did."""
+    metadata = results.get("metadata") or {}
+    notes = [str(text) for text in metadata.get("limitations") or []]
+    if metadata.get("suppressed_baseline"):
+        notes.append(f"{metadata['suppressed_baseline']} accepted findings are not shown")
+    if metadata.get("expired_exceptions"):
+        notes.append(f"{metadata['expired_exceptions']} exceptions have expired")
+    if metadata.get("fixed_since_baseline"):
+        notes.append(f"{len(metadata['fixed_since_baseline'])} accepted findings no longer exist")
+    return notes
+
+
+def _open_controls(report: dict[str, Any]) -> str:
+    return (
+        f"{report.get('not_applicable', 0)} not applicable, {report['not_assessed']} not assessed, "
+        f"{report.get('error', 0)} with errors"
+    )
 
 
 def _verdict(results: dict[str, Any]) -> str:
@@ -172,15 +209,20 @@ def _markdown(results: dict[str, Any]) -> str:
             f"## {_md(report['framework'])}",
             "",
             f"{report['failed']} failed, {report['passed']} passed, "
-            f"{report['not_assessed']} not assessed. Only controls covered by FuFuFaFa are listed.",
+            f"{_open_controls(report)}. Only controls covered by FuFuFaFa are listed. "
+            "This is not a certification.",
             "",
-            "| Control | Title | Status | Findings |",
-            "|---|---|---|---:|",
+            "| Control | Title | Status | Reason | Findings |",
+            "|---|---|---|---|---:|",
         ]
         lines += [
-            f"| {_md(c['control_id'])} | {_md(c['title'])} | {c['status']} | {c['findings']} |"
+            f"| {_md(c['control_id'])} | {_md(c['title'])} | {_md(c['status'])} "
+            f"| {_md(c.get('reason', ''))} | {c['findings']} |"
             for c in report["controls"]
         ] + [""]
+    notes = _notes(results)
+    if notes:
+        lines += ["## Notes", "", *(f"- {_md(n)}" for n in notes), ""]
     lines += ["## Findings", ""]
     for number, f in enumerate(findings, 1):
         lines += [
@@ -192,6 +234,8 @@ def _markdown(results: dict[str, Any]) -> str:
         ]
         if f.get("resource_id"):
             lines.append(f"- **Resource:** {_code(f['resource_id'])}")
+        for label, value in _facts(f):
+            lines.append(f"- **{label}:** {_md(value)}")
         if f.get("file_path"):
             lines.append(f"- **Location:** {_code(_location(f))}")
         if f.get("suggestion"):
@@ -266,15 +310,19 @@ def _html(results: dict[str, Any]) -> str:
         parts += ["<h2>Checks that could not run</h2>", table(["Area", "Reason", "Times"], rows)]
     for report in results.get("compliance", []):
         rows = [
-            [c["control_id"], c["title"], c["status"], c["findings"]] for c in report["controls"]
+            [c["control_id"], c["title"], c["status"], c.get("reason", ""), c["findings"]]
+            for c in report["controls"]
         ]
         parts += [
             f"<h2>{e(report['framework'])}</h2>",
             f"<p>{report['failed']} failed, {report['passed']} passed, "
-            f"{report['not_assessed']} not assessed. "
-            "Only controls covered by FuFuFaFa are listed.</p>",
-            table(["Control", "Title", "Status", "Findings"], rows),
+            f"{e(_open_controls(report))}. "
+            "Only controls covered by FuFuFaFa are listed. This is not a certification.</p>",
+            table(["Control", "Title", "Status", "Reason", "Findings"], rows),
         ]
+    notes = _notes(results)
+    if notes:
+        parts.append("<h2>Notes</h2><ul>" + "".join(f"<li>{e(n)}</li>" for n in notes) + "</ul>")
     parts.append(f"<h2>Findings ({len(findings)})</h2>")
     for f in findings:
         severity = f.get("severity") if f.get("severity") in SEVERITIES else "info"
@@ -286,6 +334,7 @@ def _html(results: dict[str, Any]) -> str:
         details = "".join(
             f"<dt>{label}</dt><dd><code>{e(value)}</code></dd>" for label, value in facts if value
         )
+        details += "".join(f"<dt>{label}</dt><dd>{e(v)}</dd>" for label, v in _facts(f))
         if f.get("suggestion"):
             details += f"<dt>Fix</dt><dd>{e(f['suggestion'])}</dd>"
         parts.append(
@@ -310,12 +359,15 @@ def _sarif(results: dict[str, Any]) -> str:
     items = []
     for f in _sorted(results):
         rule_id, severity = str(f.get("rule_id")), str(f.get("severity"))
+        links = [str(r) for r in f.get("references") or []]
+        help_uri = next((r for r in links if r.startswith("https://")), None)
         rules.setdefault(
             rule_id,
             {
                 "id": rule_id,
                 "name": rule_id,
                 "shortDescription": {"text": str(f.get("title") or rule_id)},
+                **({"helpUri": help_uri} if help_uri else {}),
                 "help": {"text": str(f.get("suggestion") or "Review this finding")},
                 "properties": {
                     "security-severity": _SCORE.get(severity, "0.0"),
@@ -341,6 +393,11 @@ def _sarif(results: dict[str, Any]) -> str:
                 "message": {"text": str(f.get("description") or f.get("title"))},
                 "locations": [location],
                 "partialFingerprints": {"fufufafa/v1": str(f.get("fingerprint", ""))},
+                "properties": {
+                    k: f[k]
+                    for k in ("severity", "confidence", "category", "region", "evidence", "status")
+                    if f.get(k) is not None
+                },
             }
         )
     errors = results.get("errors", [])

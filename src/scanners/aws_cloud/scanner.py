@@ -7,6 +7,7 @@ example because a permission is missing, is recorded as an error. The result is 
 """
 
 import asyncio
+import ipaddress
 import json
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -17,6 +18,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from src.config import get_settings
 from src.core.exceptions import CloudScanError, ConfigurationError, FuFuFaFaError
 from src.core.logger import ScanLogger
+from src.scanners.aws_cloud.knowledge import RULES
 from src.scanners.base import BaseScanner, Finding, Severity
 from src.scanners.secrets.detector import SecretDetector
 from src.utils.aws_boto_helper import AWSClient
@@ -42,6 +44,9 @@ SENSITIVE_PORTS = {
     11211: "Memcached",
     27017: "MongoDB",
 }
+
+# The others in SENSITIVE_PORTS speak TCP only.
+UDP_PORTS = {3389, 11211}
 
 # https://docs.aws.amazon.com/lambda/latest/dg/runtime-support-policy.md (checked 2026-12-18)
 DEPRECATED_RUNTIMES = {
@@ -93,6 +98,29 @@ def error_code(error: Exception) -> str:
     return type(error).__name__
 
 
+_DENIED = ("AccessDenied", "UnauthorizedOperation", "Forbidden", "AuthorizationError", "NotAuth")
+_THROTTLED = ("Throttl", "TooManyRequests", "RequestLimitExceeded", "SlowDown")
+_UNAVAILABLE = (
+    "OptInRequired",
+    "SubscriptionRequired",
+    "EndpointConnection",
+    "InvalidClientTokenId",
+)
+
+
+def error_kind(error: Exception) -> str:
+    """Tell a missing permission from throttling and from a region that is not available."""
+    code = error_code(error)
+    for kind, parts in (
+        ("access_denied", _DENIED),
+        ("throttled", _THROTTLED),
+        ("unavailable", _UNAVAILABLE),
+    ):
+        if any(part in code for part in parts):
+            return kind
+    return "error"
+
+
 def as_list(value: Any) -> list[Any]:
     """Policy fields hold one value or a list."""
     return value if isinstance(value, list) else [] if value is None else [value]
@@ -103,6 +131,57 @@ def is_public_principal(principal: Any) -> bool:
     return principal == "*" or (
         isinstance(principal, dict) and "*" in as_list(principal.get("AWS"))
     )
+
+
+def is_internet(network: str) -> bool:
+    """
+    True for the whole internet and for large parts of it, such as 0.0.0.0/1.
+
+    No organization owns more than a /8 of IPv4, or so much of 2000::/3 of IPv6.
+    """
+    try:
+        parsed = ipaddress.ip_network(network, strict=False)
+    except ValueError:
+        return False
+    return parsed.prefixlen < (8 if parsed.version == 4 else 7)
+
+
+def _denies_http(statement: dict[str, Any], bucket_arn: str) -> bool:
+    """Does the statement deny plain HTTP for everyone, every action and every object?"""
+    condition = statement.get("Condition") or {}
+    values = [
+        str(v).lower()
+        for operator in ("Bool", "BoolIfExists")
+        for key, value in (condition.get(operator) or {}).items()
+        if key.lower() == "aws:securetransport"
+        for v in as_list(value)
+    ]
+    # Every further condition would be an exception to the rule.
+    only_this = sum(len(block) for block in condition.values()) == 1
+    return (
+        statement.get("Effect") == "Deny"
+        and values == ["false"]
+        and only_this
+        and is_public_principal(statement.get("Principal"))
+        and bool({"*", "s3:*"} & {str(a).lower() for a in as_list(statement.get("Action"))})
+        and bool(
+            {"*", f"{bucket_arn}/*", f"{bucket_arn}*"} & set(as_list(statement.get("Resource")))
+        )
+    )
+
+
+def _records_management_events(answer: dict[str, Any]) -> bool:
+    """Does a trail record reads and writes of the management API?"""
+    kinds: set[str] = set()
+    for selector in answer.get("EventSelectors") or []:
+        if selector.get("IncludeManagementEvents"):
+            kinds.add(selector.get("ReadWriteType", "All"))
+    for selector in answer.get("AdvancedEventSelectors") or []:
+        fields = {f["Field"]: f for f in selector.get("FieldSelectors", [])}
+        if "Management" in fields.get("eventCategory", {}).get("Equals", []):
+            only = fields.get("readOnly", {}).get("Equals")
+            kinds.add({"true": "ReadOnly", "false": "WriteOnly"}[only[0]] if only else "All")
+    return "All" in kinds or {"ReadOnly", "WriteOnly"} <= kinds
 
 
 class AWSCloudScanner(BaseScanner):
@@ -148,7 +227,7 @@ class AWSCloudScanner(BaseScanner):
         self.show_progress = show_progress
         self._aws = aws
         self._account_id = ""
-        self._resources = 0
+        self._resources: dict[str, int] = {}
         self._log = ScanLogger("cloud", "")
 
     @property
@@ -162,7 +241,7 @@ class AWSCloudScanner(BaseScanner):
         """Scan the account behind the configured credentials. ``target`` is not used."""
         started_at = datetime.now(timezone.utc)
         self.clear_findings()
-        self._resources = 0
+        self._resources = {}
         self._log = ScanLogger("cloud", f"AWS account (profile: {self.profile or 'default'})")
         self._log.start()
         try:
@@ -184,7 +263,13 @@ class AWSCloudScanner(BaseScanner):
                 "account_id": self._account_id,
                 "regions": regions,
                 "services": self.services,
-                "resources_scanned": self._resources,
+                # A control for all regions cannot pass on a part of them.
+                "all_regions": self.regions is None,
+                # Console users are counted among the users already
+                "resources_scanned": sum(
+                    n for kind, n in self._resources.items() if kind != "iam:console_user"
+                ),
+                "resources": dict(sorted(self._resources.items())),
             },
         )
         self._log.end(result.total_findings, len(result.errors))
@@ -221,20 +306,22 @@ class AWSCloudScanner(BaseScanner):
 
             async def run(service: str, region: str, check: Check) -> None:
                 async with semaphore:
-                    await asyncio.to_thread(self._guard, service, check, region)
+                    await asyncio.to_thread(self._guard, service, region, check, region)
                 progress.update("checks")
 
             await asyncio.gather(*(run(*job) for job in jobs))
 
-    def _guard(self, component: str, check: Callable[..., None], *args: Any) -> None:
+    def _guard(
+        self, component: str, region: Optional[str], check: Callable[..., None], *args: Any
+    ) -> None:
         """Run one check. A failure is recorded and never stops the other checks."""
         name = getattr(check, "__name__", "check").lstrip("_")
         try:
             check(*args)
         except (ClientError, BotoCoreError, FuFuFaFaError) as e:
-            self.add_error(component, f"{name}: {error_code(e)}")
+            self.add_error(component, f"{name}: {error_code(e)}", error_kind(e), region)
         except Exception as e:  # unexpected response shape: a bug here must be visible too
-            self.add_error(component, f"{name}: unexpected {type(e).__name__}: {e}")
+            self.add_error(component, f"{name}: unexpected {type(e).__name__}: {e}", region=region)
 
     def _report(
         self,
@@ -246,8 +333,11 @@ class AWSCloudScanner(BaseScanner):
         resource_type: str,
         suggestion: str,
         arn: Optional[str] = None,
+        confidence: float = 1.0,
+        observed: Optional[dict[str, Any]] = None,
         **metadata: Any,
     ) -> None:
+        source, impact = RULES[rule_id]
         self.add_finding(
             Finding(
                 rule_id=rule_id,
@@ -259,34 +349,52 @@ class AWSCloudScanner(BaseScanner):
                 resource_arn=arn,
                 suggestion=suggestion,
                 metadata=metadata,
+                confidence=confidence,
+                account_id=self._account_id,
+                impact=impact,
+                evidence=[
+                    {
+                        "source": source,
+                        "resource": arn or resource,
+                        "observed": observed or {},
+                        "collected_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ],
             )
         )
         if severity in (Severity.CRITICAL, Severity.HIGH):
             self._log.finding(severity.value, title, resource)
 
-    def _count(self, number: int = 1) -> None:
+    def _count(self, kind: str) -> None:
         with self._mutex:
-            self._resources += number
+            self._resources[kind] = self._resources.get(kind, 0) + 1
 
     # -- S3 ----------------------------------------------------------------------
 
     def _check_s3(self, region: str) -> None:
         s3 = self.aws.get_client("s3")
-        account = {}
+        account: Optional[dict[str, bool]] = {}
         try:
             account = self.aws.get_client("s3control").get_public_access_block(
                 AccountId=self._account_id
             )["PublicAccessBlockConfiguration"]
         except ClientError as e:
             if error_code(e) != "NoSuchPublicAccessBlockConfiguration":
-                self.add_error("s3", f"account public access block: {error_code(e)}")
-        for bucket in s3.list_buckets().get("Buckets", []):
-            self._count()
+                self.add_error("s3", f"account public access block: {error_code(e)}", error_kind(e))
+                account = None
+        for bucket in self._buckets(s3):
+            self._count("s3:bucket")
             name = bucket["Name"]
-            self._guard("s3", self._check_bucket_access, s3, name, account)
-            self._guard("s3", self._check_bucket_settings, s3, name)
+            self._guard("s3", None, self._check_bucket_access, s3, name, account)
+            self._guard("s3", None, self._check_bucket_settings, s3, name)
 
-    def _check_bucket_access(self, s3: Any, name: str, account: dict[str, bool]) -> None:
+    def _buckets(self, s3: Any) -> list[dict[str, Any]]:
+        if s3.can_paginate("list_buckets") is True:  # needed above 10,000 buckets
+            return list(self.aws.paginate(s3, "list_buckets", "Buckets"))
+        return list(s3.list_buckets().get("Buckets", []))
+
+    def _check_bucket_access(self, s3: Any, name: str, account: Optional[dict[str, bool]]) -> None:
+        """``account`` holds the settings of the account, or None if they are unknown."""
         arn = f"arn:aws:s3:::{name}"
         kind = "AWS::S3::Bucket"
         try:
@@ -302,18 +410,21 @@ class AWSCloudScanner(BaseScanner):
             "RestrictPublicBuckets",
         )
         # The stricter of the account and the bucket setting applies.
-        active = {f: bool(account.get(f) or (own or {}).get(f)) for f in flags}
+        active = {f: bool((account or {}).get(f) or (own or {}).get(f)) for f in flags}
         missing = [f for f in flags if not active[f]]
         if missing:
             self._report(
                 "S3-PUBLIC-ACCESS-BLOCK" if own else "S3-NO-PUBLIC-ACCESS-BLOCK",
                 Severity.HIGH,
                 "S3 Public Access Block Not Fully Enabled",
-                f"Bucket {name} is not protected by: {', '.join(missing)}",
+                f"Bucket {name} is not protected by: {', '.join(missing)}"
+                + ("" if account is not None else ". The setting of the account is unknown"),
                 name,
                 kind,
                 "Enable all four public access block settings on the bucket or the account",
                 arn,
+                confidence=1.0 if account is not None else 0.5,
+                observed={"bucket": own, "account": account},
             )
 
         statements = self._bucket_policy(s3, name)
@@ -349,12 +460,7 @@ class AWSCloudScanner(BaseScanner):
                     "Set the bucket to 'Bucket owner enforced' to disable ACLs",
                     arn,
                 )
-        if not any(
-            s.get("Effect") == "Deny"
-            and str(s.get("Condition", {}).get("Bool", {}).get("aws:SecureTransport")).lower()
-            in ("false", "['false']")
-            for s in statements
-        ):
+        if not any(_denies_http(s, arn) for s in statements):
             self._report(
                 "S3-NO-TLS-POLICY",
                 Severity.LOW,
@@ -422,7 +528,7 @@ class AWSCloudScanner(BaseScanner):
     def _check_security_groups(self, region: str) -> None:
         ec2 = self.aws.get_client("ec2", region)
         for group in self.aws.paginate(ec2, "describe_security_groups", "SecurityGroups"):
-            self._count()
+            self._count("ec2:security_group")
             group_id, name = group["GroupId"], group.get("GroupName", "")
             if name == "default" and (
                 group.get("IpPermissions") or group.get("IpPermissionsEgress")
@@ -440,7 +546,7 @@ class AWSCloudScanner(BaseScanner):
             for rule in group.get("IpPermissions", []):
                 ranges = {r.get("CidrIp") for r in rule.get("IpRanges", [])}
                 ranges |= {r.get("CidrIpv6") for r in rule.get("Ipv6Ranges", [])}
-                for source in sorted(ranges & {"0.0.0.0/0", "::/0"}):
+                for source in sorted(r for r in ranges if r and is_internet(r)):
                     self._report_open_rule(group_id, name, rule, source, region)
 
     def _report_open_rule(
@@ -450,14 +556,24 @@ class AWSCloudScanner(BaseScanner):
         if protocol in ("icmp", "icmpv6", "1", "58"):
             return
         everything = protocol == "-1"
+        udp = protocol in ("udp", "17")
+        has_ports = everything or udp or protocol in ("tcp", "6")
         low = 0 if everything else int(rule.get("FromPort", 0))
         high = 65535 if everything else int(rule.get("ToPort", 65535))
         shown = (
             "all traffic"
             if everything
-            else f"{protocol} {low}-{high}" if low != high else f"{protocol} {low}"
+            else (
+                f"IP protocol {protocol}"
+                if not has_ports
+                else f"{protocol} {low}-{high}" if low != high else f"{protocol} {low}"
+            )
         )
-        exposed = [label for port, label in SENSITIVE_PORTS.items() if low <= port <= high]
+        exposed = [
+            label
+            for port, label in SENSITIVE_PORTS.items()
+            if has_ports and low <= port <= high and (not udp or port in UDP_PORTS)
+        ]
         admin = any(low <= port <= high for port in ADMIN_PORTS) and protocol in ("-1", "tcp", "6")
         if admin:
             rule_id, severity = "EC2-SG-OPEN-SENSITIVE-PORT", Severity.CRITICAL
@@ -467,7 +583,7 @@ class AWSCloudScanner(BaseScanner):
             rule_id, severity = "EC2-SG-OPEN-WEB", Severity.INFO
         else:
             rule_id, severity = "EC2-SG-OPEN-TO-WORLD", Severity.MEDIUM
-        if source == "::/0" and admin:
+        if ":" in source and admin:
             rule_id += "-IPV6"
         detail = f" This includes {', '.join(exposed[:6])}." if exposed else ""
         self._report(
@@ -482,6 +598,12 @@ class AWSCloudScanner(BaseScanner):
             port=shown,
             source=source,
             discriminator=f"{shown}|{source}",
+            observed={
+                "protocol": protocol,
+                "from_port": rule.get("FromPort"),
+                "to_port": rule.get("ToPort"),
+                "source": source,
+            },
         )
 
     def _check_ebs(self, region: str) -> None:
@@ -498,7 +620,7 @@ class AWSCloudScanner(BaseScanner):
                 region=region,
             )
         for volume in self.aws.paginate(ec2, "describe_volumes", "Volumes"):
-            self._count()
+            self._count("ec2:volume")
             if not volume.get("Encrypted"):
                 self._report(
                     "EC2-EBS-NOT-ENCRYPTED",
@@ -517,7 +639,7 @@ class AWSCloudScanner(BaseScanner):
             for instance in reservation.get("Instances", []):
                 if instance.get("State", {}).get("Name") == "terminated":
                     continue
-                self._count()
+                self._count("ec2:instance")
                 options = instance.get("MetadataOptions", {})
                 if options.get("HttpEndpoint") == "disabled":
                     continue
@@ -537,7 +659,7 @@ class AWSCloudScanner(BaseScanner):
     def _check_public_images(self, region: str) -> None:
         ec2 = self.aws.get_client("ec2", region)
         for image in ec2.describe_images(Owners=["self"])["Images"]:
-            self._count()
+            self._count("ec2:image")
             if image.get("Public"):
                 self._report(
                     "EC2-PUBLIC-AMI",
@@ -638,8 +760,8 @@ class AWSCloudScanner(BaseScanner):
     def _check_users(self, region: str) -> None:
         iam = self.aws.get_client("iam")
         for user in self.aws.paginate(iam, "list_users", "Users"):
-            self._count()
-            self._guard("iam", self._check_user, iam, user)
+            self._count("iam:user")
+            self._guard("iam", None, self._check_user, iam, user)
 
     def _check_user(self, iam: Any, user: dict[str, Any]) -> None:
         name, arn, kind = user["UserName"], user["Arn"], "AWS::IAM::User"
@@ -651,6 +773,7 @@ class AWSCloudScanner(BaseScanner):
                 raise
             login = None
         if login:
+            self._count("iam:console_user")
             if not iam.list_mfa_devices(UserName=name)["MFADevices"]:
                 self._report(
                     "IAM-USER-NO-MFA",
@@ -692,6 +815,7 @@ class AWSCloudScanner(BaseScanner):
         for key in self.aws.paginate(iam, "list_access_keys", "AccessKeyMetadata", UserName=name):
             if key["Status"] != "Active":
                 continue
+            self._count("iam:access_key")
             key_id, age = key["AccessKeyId"], (now - key["CreateDate"]).days
             if age > 90:
                 self._report(
@@ -724,7 +848,7 @@ class AWSCloudScanner(BaseScanner):
         rds = self.aws.get_client("rds", region)
         kind = "AWS::RDS::DBInstance"
         for db in self.aws.paginate(rds, "describe_db_instances", "DBInstances"):
-            self._count()
+            self._count("rds:instance")
             name, arn = db["DBInstanceIdentifier"], db.get("DBInstanceArn")
             if db.get("PubliclyAccessible"):
                 self._report(
@@ -789,8 +913,8 @@ class AWSCloudScanner(BaseScanner):
             get_all_patterns(), load_rules(get_settings().secret_rules_path), None
         )
         for function in self.aws.paginate(client, "list_functions", "Functions"):
-            self._count()
-            self._guard("lambda", self._check_function, client, function, region, detector)
+            self._count("lambda:function")
+            self._guard("lambda", region, self._check_function, client, function, region, detector)
 
     def _check_function(
         self, client: Any, function: dict[str, Any], region: str, detector: SecretDetector
@@ -810,7 +934,16 @@ class AWSCloudScanner(BaseScanner):
                 region=region,
                 runtime=runtime,
             )
-        variables = function.get("Environment", {}).get("Variables", {})
+        environment = function.get("Environment", {})
+        if environment.get("Error"):  # for example, no permission to use the KMS key
+            code = environment["Error"].get("ErrorCode", "unknown")
+            self.add_error(
+                "lambda",
+                f"environment variables could not be decrypted: {code}",
+                "access_denied" if "AccessDenied" in code else "error",
+                region,
+            )
+        variables = environment.get("Variables", {})
         text = "\n".join(f'{k}="{v}"' for k, v in variables.items())
         for hit in detector.detect(text, "lambda.env"):
             self._report(
@@ -825,6 +958,8 @@ class AWSCloudScanner(BaseScanner):
                 region=region,
                 matched_value=hit.metadata["matched_value"],
                 variable=hit.metadata["line_content"].split("=", 1)[0],
+                secret_check=hit.metadata["secret_check"],
+                confidence=hit.confidence or 0.5,
                 discriminator=hit.metadata["line_content"],
             )
         try:
@@ -865,7 +1000,7 @@ class AWSCloudScanner(BaseScanner):
             if log.get("FlowLogStatus", "ACTIVE") == "ACTIVE"
         }
         for vpc in self.aws.paginate(ec2, "describe_vpcs", "Vpcs"):
-            self._count()
+            self._count("vpc:vpc")
             if vpc["VpcId"] not in logged:
                 self._report(
                     "VPC-NO-FLOW-LOGS",
@@ -882,45 +1017,10 @@ class AWSCloudScanner(BaseScanner):
         client = self.aws.get_client("cloudtrail", region)
         kind = "AWS::CloudTrail::Trail"
         trails = client.describe_trails(includeShadowTrails=True)["trailList"]
-        covered = False
+        covered: list[Optional[bool]] = []
         for trail in trails:
-            self._count()
-            name, arn = trail["Name"], trail.get("TrailARN")
-            logging = client.get_trail_status(Name=arn or name).get("IsLogging", False)
-            if not logging:
-                self._report(
-                    "CLOUDTRAIL-NOT-LOGGING",
-                    Severity.HIGH,
-                    "CloudTrail Trail Is Stopped",
-                    f"Trail {name} exists but does not record events",
-                    name,
-                    kind,
-                    "Start logging and find out who stopped it",
-                    arn,
-                )
-            covered = covered or (logging and trail.get("IsMultiRegionTrail", False))
-            if not trail.get("LogFileValidationEnabled"):
-                self._report(
-                    "CLOUDTRAIL-NO-LOG-VALIDATION",
-                    Severity.MEDIUM,
-                    "CloudTrail Log File Validation Not Enabled",
-                    f"Trail {name} does not create digest files",
-                    name,
-                    kind,
-                    "Enable log file validation to detect changed logs",
-                    arn,
-                )
-            if not trail.get("KmsKeyId"):
-                self._report(
-                    "CLOUDTRAIL-NO-KMS",
-                    Severity.LOW,
-                    "CloudTrail Logs Not Encrypted With KMS",
-                    f"Trail {name} does not use a KMS key",
-                    name,
-                    kind,
-                    "Encrypt the trail with a customer managed KMS key",
-                    arn,
-                )
+            self._count("cloudtrail:trail")
+            self._guard("cloudtrail", region, self._check_trail, client, trail, covered)
         if not trails:
             self._report(
                 "CLOUDTRAIL-NOT-ENABLED",
@@ -931,41 +1031,96 @@ class AWSCloudScanner(BaseScanner):
                 kind,
                 "Create a multi-region trail",
             )
-        elif not covered:
+        elif not any(covered) and None not in covered:
             self._report(
                 "CLOUDTRAIL-NOT-MULTIREGION",
                 Severity.MEDIUM,
                 "No Active Multi-Region Trail",
-                "No running trail records events in all regions",
+                "No running trail records all management events in all regions",
                 "CloudTrail",
                 kind,
-                "Enable multi-region logging on one trail",
+                "Enable one multi-region trail with read and write management events",
+            )
+
+    def _check_trail(
+        self, client: Any, trail: dict[str, Any], covered: list[Optional[bool]]
+    ) -> None:
+        """
+        Append to ``covered`` whether the trail records all management events everywhere.
+
+        None stays there if the answer is not known, because a check failed.
+        """
+        covered.append(None)
+        name, arn, kind = trail["Name"], trail.get("TrailARN"), "AWS::CloudTrail::Trail"
+        logging = client.get_trail_status(Name=arn or name).get("IsLogging", False)
+        if not logging:
+            self._report(
+                "CLOUDTRAIL-NOT-LOGGING",
+                Severity.HIGH,
+                "CloudTrail Trail Is Stopped",
+                f"Trail {name} exists but does not record events",
+                name,
+                kind,
+                "Start logging and find out who stopped it",
+                arn,
+            )
+        if logging and trail.get("IsMultiRegionTrail"):
+            # Selectors can only be read in the home region of the trail.
+            home = self.aws.get_client("cloudtrail", trail.get("HomeRegion") or self.aws.region)
+            selectors = home.get_event_selectors(TrailName=arn or name)
+            covered[-1] = _records_management_events(selectors)
+        else:
+            covered[-1] = False
+        if not trail.get("LogFileValidationEnabled"):
+            self._report(
+                "CLOUDTRAIL-NO-LOG-VALIDATION",
+                Severity.MEDIUM,
+                "CloudTrail Log File Validation Not Enabled",
+                f"Trail {name} does not create digest files",
+                name,
+                kind,
+                "Enable log file validation to detect changed logs",
+                arn,
+            )
+        if not trail.get("KmsKeyId"):
+            self._report(
+                "CLOUDTRAIL-NO-KMS",
+                Severity.LOW,
+                "CloudTrail Logs Not Encrypted With KMS",
+                f"Trail {name} does not use a KMS key",
+                name,
+                kind,
+                "Encrypt the trail with a customer managed KMS key",
+                arn,
             )
 
     def _check_kms(self, region: str) -> None:
         kms = self.aws.get_client("kms", region)
         for item in self.aws.paginate(kms, "list_keys", "Keys"):
-            key = kms.describe_key(KeyId=item["KeyId"])["KeyMetadata"]
-            if (
-                key.get("KeyManager") != "CUSTOMER"
-                or key.get("KeyState") != "Enabled"
-                or key.get("KeySpec") != "SYMMETRIC_DEFAULT"
-                or key.get("Origin") != "AWS_KMS"
-            ):
-                continue  # rotation applies only to enabled symmetric customer keys
-            self._count()
-            if not kms.get_key_rotation_status(KeyId=item["KeyId"])["KeyRotationEnabled"]:
-                self._report(
-                    "KMS-NO-ROTATION",
-                    Severity.LOW,
-                    "KMS Key Rotation Not Enabled",
-                    f"KMS key {item['KeyId']} in {region} is not rotated",
-                    item["KeyId"],
-                    "AWS::KMS::Key",
-                    "Enable automatic key rotation",
-                    key.get("Arn"),
-                    region=region,
-                )
+            self._guard("kms", region, self._check_key, kms, item["KeyId"], region)
+
+    def _check_key(self, kms: Any, key_id: str, region: str) -> None:
+        key = kms.describe_key(KeyId=key_id)["KeyMetadata"]
+        if (
+            key.get("KeyManager") != "CUSTOMER"
+            or key.get("KeyState") != "Enabled"
+            or key.get("KeySpec") != "SYMMETRIC_DEFAULT"
+            or key.get("Origin") != "AWS_KMS"
+        ):
+            return  # rotation applies only to enabled symmetric customer keys
+        self._count("kms:customer_key")
+        if not kms.get_key_rotation_status(KeyId=key_id)["KeyRotationEnabled"]:
+            self._report(
+                "KMS-NO-ROTATION",
+                Severity.LOW,
+                "KMS Key Rotation Not Enabled",
+                f"KMS key {key_id} in {region} is not rotated",
+                key_id,
+                "AWS::KMS::Key",
+                "Enable automatic key rotation",
+                key.get("Arn"),
+                region=region,
+            )
 
     def _check_guardduty(self, region: str) -> None:
         client = self.aws.get_client("guardduty", region)

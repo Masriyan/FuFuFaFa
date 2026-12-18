@@ -9,7 +9,9 @@ from typing import Any, Generator, Optional
 
 import boto3
 from botocore.config import Config
+from botocore.credentials import DeferredRefreshableCredentials
 from botocore.exceptions import BotoCoreError, ClientError
+from botocore.session import get_session
 
 from src.config import get_settings
 from src.core.exceptions import AWSError
@@ -44,14 +46,14 @@ class AWSClient:
             profile: AWS profile name (optional)
             region: AWS region (optional, uses config default)
             assume_role_arn: ARN of role to assume (optional)
-            external_id: External ID for assume role (optional)
+            external_id: External ID for assume role (default: FUFUFAFA_AWS_EXTERNAL_ID)
         """
         settings = get_settings()
 
         self.profile = profile or settings.aws_profile
         self.region = region or settings.aws_region
         self.assume_role_arn = assume_role_arn or settings.aws_assume_role_arn
-        self.external_id = external_id
+        self.external_id = external_id or settings.aws_external_id
 
         # Configure retries
         self._config = Config(
@@ -64,7 +66,7 @@ class AWSClient:
         )
 
         self._session: Optional[boto3.Session] = None
-        self._assumed_credentials: Optional[dict[str, Any]] = None
+        self._assumed_session: Optional[boto3.Session] = None
         self._clients: dict[tuple[str, str], Any] = {}
         # Creating clients is not thread-safe in boto3; using them is.
         self._lock = threading.Lock()
@@ -88,32 +90,44 @@ class AWSClient:
                 )
         return self._session
 
-    def _get_assumed_credentials(self) -> dict[str, Any]:
-        """Get credentials from assumed role."""
-        if self._assumed_credentials is None:
-            sts = self.session.client("sts", config=self._config)
+    def _assume_role(self) -> dict[str, Any]:
+        """Get credentials of the role, in the form that botocore expects."""
+        parameters = {
+            "RoleArn": self.assume_role_arn,
+            "RoleSessionName": "FuFuFaFaSession",
+            "DurationSeconds": 3600,
+        }
+        if self.external_id:
+            parameters["ExternalId"] = self.external_id
+        try:
+            answer = self.session.client("sts", config=self._config).assume_role(**parameters)
+        except ClientError as e:
+            raise AWSError(
+                f"Failed to assume role: {e}",
+                service="sts",
+                operation="assume_role",
+                details={"role_arn": self.assume_role_arn},
+            ) from e
+        credentials = answer["Credentials"]
+        return {
+            "access_key": credentials["AccessKeyId"],
+            "secret_key": credentials["SecretAccessKey"],
+            "token": credentials["SessionToken"],
+            "expiry_time": credentials["Expiration"].isoformat(),
+        }
 
-            assume_params = {
-                "RoleArn": self.assume_role_arn,
-                "RoleSessionName": "FuFuFaFaSession",
-                "DurationSeconds": 3600,
-            }
-
-            if self.external_id:
-                assume_params["ExternalId"] = self.external_id
-
-            try:
-                response = sts.assume_role(**assume_params)
-                self._assumed_credentials = response["Credentials"]
-            except ClientError as e:
-                raise AWSError(
-                    f"Failed to assume role: {e}",
-                    service="sts",
-                    operation="assume_role",
-                    details={"role_arn": self.assume_role_arn},
-                ) from e
-
-        return self._assumed_credentials
+    def _active_session(self) -> boto3.Session:
+        """The session for all scans. Role credentials are renewed before they expire."""
+        if not self.assume_role_arn:
+            return self.session
+        if self._assumed_session is None:
+            core = get_session()
+            core.set_config_variable("region", self.region)
+            core._credentials = DeferredRefreshableCredentials(  # type: ignore[attr-defined]
+                self._assume_role, "sts-assume-role"
+            )
+            self._assumed_session = boto3.Session(botocore_session=core)
+        return self._assumed_session
 
     def get_client(self, service_name: str, region: Optional[str] = None) -> Any:
         """
@@ -134,17 +148,9 @@ class AWSClient:
 
     def _create_client(self, service_name: str, region: str) -> Any:
         try:
-            if self.assume_role_arn:
-                creds = self._get_assumed_credentials()
-                return boto3.client(
-                    service_name,
-                    region_name=region,
-                    aws_access_key_id=creds["AccessKeyId"],
-                    aws_secret_access_key=creds["SecretAccessKey"],
-                    aws_session_token=creds["SessionToken"],
-                    config=self._config,
-                )
-            return self.session.client(service_name, region_name=region, config=self._config)
+            return self._active_session().client(
+                service_name, region_name=region, config=self._config
+            )
         except BotoCoreError as e:  # unknown profile, missing SSO session and similar
             raise AWSError(f"Cannot create AWS client: {e}", service=service_name) from e
 

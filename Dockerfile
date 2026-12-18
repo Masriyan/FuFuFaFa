@@ -1,11 +1,11 @@
-FROM python:3.13-slim AS builder
+FROM python:3.15-slim AS builder
 WORKDIR /build
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 COPY rules ./rules
 RUN pip wheel --no-cache-dir --wheel-dir /wheels ".[all]"
 
-FROM python:3.13-slim
+FROM python:3.15-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*

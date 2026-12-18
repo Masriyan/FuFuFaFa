@@ -57,12 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Trust policies: `Deny` for callers outside the organization was ignored, and any condition at all counted as a limit
 - A GitHub OIDC provider was recognised by a part of its name, so other hosts matched too
 - Escalation paths through policies owned by AWS were reported in GovCloud and China
-- Attack paths ignored S3 Block Public Access and public ACLs, and showed a short conditional path instead of a longer certain one
 - Lambda functions with a URL that is limited to an organization were reported as public
-- A scan of fewer services, regions or files reported the rest as fixed
-- Service control policies that could not be read because of throttling were not an error
-- Account, region, impact and evidence were not saved to the database
-- Secret scans of long lines and attack paths in accounts with many roles took time that grew with the square of the size
+- Secret scans of long lines took time that grew with the square of the length
+- An ignore comment in a Lambda variable hid its secret
 - A replaced key hid the old one in the git history, and was accepted by the baseline of the old one
 - A baseline of one AWS account hid findings of another
 - CIS controls passed although only some regions were scanned, the account had no such resource, the trail recorded no management events, or the result came from `iam analyze`
